@@ -216,6 +216,7 @@ final class WeatherService {
         }
 
         func writeCache(_ snapshot: WeatherSnapshot, generation: Int) async {
+            guard !Task.isCancelled else { return }
             await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
                 queue.async {
                     defer { continuation.resume() }

@@ -69,13 +69,19 @@ final class SettingsViewModel: ObservableObject {
         self.onOpenCodexFolder = onOpenCodexFolder
     }
 
-    func refresh(config: AppConfig, displays: [DisplayDescriptor], loginStatus: LoginItemStatus) {
-        let previousExecutable = self.config.agents.codex.executablePath
+    func refresh(
+        config: AppConfig,
+        displays: [DisplayDescriptor],
+        loginStatus: LoginItemStatus,
+        preservePendingDrafts: Bool = true
+    ) {
+        let previousConfig = self.config
+        let previousExecutable = previousConfig.agents.codex.executablePath
         self.config = config
         self.displays = displays
         self.loginStatus = loginStatus
         loginError = nil
-        syncDrafts(from: config)
+        syncDrafts(from: config, previous: previousConfig, preservePending: preservePendingDrafts)
         if previousExecutable != config.agents.codex.executablePath || detectedCodexExecutablePath == nil {
             refreshDetectedCodexExecutable()
         }
@@ -280,7 +286,7 @@ final class SettingsViewModel: ObservableObject {
             config.weather.qweather.projectID = draftQWeatherProjectID
             config.weather.qweather.privateKeyPath = draftQWeatherPrivateKeyPath
         }
-        syncDrafts(from: config)
+        syncDrafts(from: config, previous: nil, preservePending: false)
         refreshDetectedCodexExecutable()
     }
 
@@ -300,7 +306,10 @@ final class SettingsViewModel: ObservableObject {
     func openLoginSettings() { onOpenLoginSettings() }
     func openConfigFolder() { onOpenConfigFolder() }
     func importConfig() { onImportConfig() }
-    func exportConfig() { onExportConfig() }
+    func exportConfig() {
+        commitAllDrafts()
+        onExportConfig()
+    }
     func resetConfig() { onResetConfig() }
     func reconnectCodex() {
         commitCodexSettings()
@@ -320,16 +329,72 @@ final class SettingsViewModel: ObservableObject {
         refreshDetectedCodexExecutable()
     }
 
-    private func syncDrafts(from config: AppConfig) {
-        draftNetworkHost = config.system.networkQuality.host
-        draftCodexExecutablePath = config.agents.codex.executablePath ?? ""
-        draftCodexHomePath = config.agents.codex.codexHomePath ?? ""
-        draftMarketSymbols = config.market.symbols.joined(separator: ", ")
-        draftWeatherLocationName = config.weather.location.name
-        draftQWeatherApiHost = config.weather.qweather.apiHost
-        draftQWeatherKeyID = config.weather.qweather.keyID
-        draftQWeatherProjectID = config.weather.qweather.projectID
-        draftQWeatherPrivateKeyPath = config.weather.qweather.privateKeyPath
+    static func formattedCustomInterval(_ seconds: TimeInterval) -> String {
+        guard seconds.isFinite else { return "Custom" }
+        let rounded = seconds.rounded()
+        if let whole = Int(exactly: rounded) {
+            return "Custom (\(whole)s)"
+        }
+        return String(format: "Custom (%.3gs)", rounded)
+    }
+
+    private func syncDrafts(from next: AppConfig, previous: AppConfig?, preservePending: Bool) {
+        func shouldSync(_ currentDraft: String, previousFormatted: String, nextFormatted: String) -> Bool {
+            guard preservePending, let previous else { return true }
+            _ = previous
+            if currentDraft != previousFormatted {
+                return previousFormatted != nextFormatted
+            }
+            return true
+        }
+
+        let prevHost = previous?.system.networkQuality.host ?? ""
+        if shouldSync(draftNetworkHost, previousFormatted: prevHost, nextFormatted: next.system.networkQuality.host) {
+            draftNetworkHost = next.system.networkQuality.host
+        }
+
+        let prevExec = previous?.agents.codex.executablePath ?? ""
+        let nextExec = next.agents.codex.executablePath ?? ""
+        if shouldSync(draftCodexExecutablePath, previousFormatted: prevExec, nextFormatted: nextExec) {
+            draftCodexExecutablePath = nextExec
+        }
+
+        let prevHome = previous?.agents.codex.codexHomePath ?? ""
+        let nextHome = next.agents.codex.codexHomePath ?? ""
+        if shouldSync(draftCodexHomePath, previousFormatted: prevHome, nextFormatted: nextHome) {
+            draftCodexHomePath = nextHome
+        }
+
+        let prevSymbols = previous?.market.symbols.joined(separator: ", ") ?? ""
+        let nextSymbols = next.market.symbols.joined(separator: ", ")
+        if shouldSync(draftMarketSymbols, previousFormatted: prevSymbols, nextFormatted: nextSymbols) {
+            draftMarketSymbols = nextSymbols
+        }
+
+        let prevLocation = previous?.weather.location.name ?? ""
+        if shouldSync(draftWeatherLocationName, previousFormatted: prevLocation, nextFormatted: next.weather.location.name) {
+            draftWeatherLocationName = next.weather.location.name
+        }
+
+        let prevApiHost = previous?.weather.qweather.apiHost ?? ""
+        if shouldSync(draftQWeatherApiHost, previousFormatted: prevApiHost, nextFormatted: next.weather.qweather.apiHost) {
+            draftQWeatherApiHost = next.weather.qweather.apiHost
+        }
+
+        let prevKeyID = previous?.weather.qweather.keyID ?? ""
+        if shouldSync(draftQWeatherKeyID, previousFormatted: prevKeyID, nextFormatted: next.weather.qweather.keyID) {
+            draftQWeatherKeyID = next.weather.qweather.keyID
+        }
+
+        let prevProjectID = previous?.weather.qweather.projectID ?? ""
+        if shouldSync(draftQWeatherProjectID, previousFormatted: prevProjectID, nextFormatted: next.weather.qweather.projectID) {
+            draftQWeatherProjectID = next.weather.qweather.projectID
+        }
+
+        let prevKeyPath = previous?.weather.qweather.privateKeyPath ?? ""
+        if shouldSync(draftQWeatherPrivateKeyPath, previousFormatted: prevKeyPath, nextFormatted: next.weather.qweather.privateKeyPath) {
+            draftQWeatherPrivateKeyPath = next.weather.qweather.privateKeyPath
+        }
     }
 
     private func refreshDetectedCodexExecutable() {
@@ -468,7 +533,7 @@ private struct DashboardSettingsView: View {
                     Text("90 seconds").tag(TimeInterval(90))
                     Text("2 minutes").tag(TimeInterval(120))
                     if !presetRotationIntervals.contains(model.config.pages.rotation.intervalSeconds) {
-                        Text("Custom (\(Int(model.config.pages.rotation.intervalSeconds.rounded()))s)")
+                        Text(SettingsViewModel.formattedCustomInterval(model.config.pages.rotation.intervalSeconds))
                             .tag(model.config.pages.rotation.intervalSeconds)
                     }
                 }
@@ -502,7 +567,7 @@ private struct MonitoringSettingsView: View {
                     Text("5 seconds").tag(TimeInterval(5))
                     Text("10 seconds").tag(TimeInterval(10))
                     if !presetProcessIntervals.contains(model.config.system.processes.refreshIntervalSeconds) {
-                        Text("Custom (\(Int(model.config.system.processes.refreshIntervalSeconds.rounded()))s)")
+                        Text(SettingsViewModel.formattedCustomInterval(model.config.system.processes.refreshIntervalSeconds))
                             .tag(model.config.system.processes.refreshIntervalSeconds)
                     }
                 }

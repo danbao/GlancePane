@@ -341,6 +341,7 @@ struct GlancePaneTestRunner {
         ]
         tests.append(contentsOf: dashboardCompositionTestCases())
         tests.append(contentsOf: auditOptimizationTestCases())
+        tests.append(contentsOf: issue33RegressionTestCases())
 
         let filter = ProcessInfo.processInfo.environment["GLANCEPANE_TEST_FILTER"] ?? ""
         let selectedTests = tests.filter { filter.isEmpty || $0.name.localizedCaseInsensitiveContains(filter) }

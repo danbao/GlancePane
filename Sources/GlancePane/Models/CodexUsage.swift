@@ -43,12 +43,19 @@ struct CodexAccountUsage: Codable, Equatable {
 
     func todayTokens(now: Date = Date(), calendar: Calendar = .current) -> Int64 {
         let key = CodexDailyUsage.dateKey(for: now, calendar: calendar)
-        return dailyUsage.first(where: { $0.date == key })?.tokens ?? 0
+        return dailyUsage.reduce(into: Int64(0)) { total, item in
+            if item.date == key {
+                total = Self.saturatingAdd(total, item.tokens)
+            }
+        }
     }
 
     func recentDailyUsage(days: Int, now: Date = Date(), calendar: Calendar = .current) -> [CodexDailyUsage] {
         let count = max(1, days)
-        let values = Dictionary(dailyUsage.map { ($0.date, $0.tokens) }, uniquingKeysWith: +)
+        let values = Dictionary(
+            dailyUsage.map { ($0.date, $0.tokens) },
+            uniquingKeysWith: Self.saturatingAdd
+        )
         let startOfToday = calendar.startOfDay(for: now)
 
         return (0..<count).reversed().compactMap { offset in
@@ -56,6 +63,14 @@ struct CodexAccountUsage: Codable, Equatable {
             let key = CodexDailyUsage.dateKey(for: date, calendar: calendar)
             return CodexDailyUsage(date: key, tokens: values[key] ?? 0)
         }
+    }
+
+    private static func saturatingAdd(_ lhs: Int64, _ rhs: Int64) -> Int64 {
+        let (sum, overflow) = lhs.addingReportingOverflow(rhs)
+        if !overflow {
+            return sum
+        }
+        return rhs >= 0 ? Int64.max : Int64.min
     }
 }
 

@@ -52,8 +52,27 @@ final class NetworkCollector {
         )
     }
 
-    static func byteDelta(current: UInt32, previous: UInt32) -> UInt64 {
-        UInt64(current &- previous)
+    static func byteDelta(
+        current: UInt32,
+        previous: UInt32,
+        elapsed: TimeInterval = 1
+    ) -> UInt64 {
+        if current >= previous {
+            return UInt64(current - previous)
+        }
+
+        guard elapsed.isFinite, elapsed > 0 else { return 0 }
+        let wrapped = UInt64(current &- previous)
+        let maxPlausibleBytesPerSecond = 1_250_000_000.0 // 10 Gbps ceiling
+        let elapsedBudget = min(Double(Int32.max), maxPlausibleBytesPerSecond * elapsed)
+        let maxWrapDelta = UInt64(max(0, elapsedBudget))
+        guard wrapped <= maxWrapDelta else {
+            return 0
+        }
+        if current == 0 && wrapped > 64_000_000 {
+            return 0
+        }
+        return wrapped
     }
 
     private func updatePath(_ path: NWPath) {
@@ -126,7 +145,7 @@ final class NetworkCollector {
         )
     }
 
-    private func sampleSpeed(from current: NetworkByteSample) -> (down: Double, up: Double) {
+    func sampleSpeed(from current: NetworkByteSample) -> (down: Double, up: Double) {
         defer { previousSample = current }
 
         guard let previousSample,
@@ -144,8 +163,8 @@ final class NetworkCollector {
         var upDelta: UInt64 = 0
         for (name, counts) in current.countersByInterface {
             guard let previousCounts = previousSample.countersByInterface[name] else { continue }
-            downDelta &+= Self.byteDelta(current: counts.received, previous: previousCounts.received)
-            upDelta &+= Self.byteDelta(current: counts.sent, previous: previousCounts.sent)
+            downDelta &+= Self.byteDelta(current: counts.received, previous: previousCounts.received, elapsed: elapsed)
+            upDelta &+= Self.byteDelta(current: counts.sent, previous: previousCounts.sent, elapsed: elapsed)
         }
 
         return (Double(downDelta) / elapsed, Double(upDelta) / elapsed)
@@ -237,12 +256,12 @@ final class NetworkCollector {
     }
 }
 
-private struct InterfaceByteCounters {
+struct InterfaceByteCounters {
     var received: UInt32
     var sent: UInt32
 }
 
-private struct NetworkByteSample {
+struct NetworkByteSample {
     let interface: String?
     let countersByInterface: [String: InterfaceByteCounters]
     let capturedAtUptime: TimeInterval

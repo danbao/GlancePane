@@ -356,7 +356,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func reloadConfig() {
         let config = configStore.load()
         applyModelConfig(config)
-        refreshSettingsWindow()
+        refreshSettingsWindow(preservePendingDrafts: false)
     }
 
     private func showSettings() {
@@ -432,12 +432,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func refreshSettingsWindow() {
+    private func refreshSettingsWindow(preservePendingDrafts: Bool = true) {
         guard let model = dashboardModel else { return }
         settingsWindowController?.viewModel.refresh(
             config: model.config,
             displays: displayManager.displays(),
-            loginStatus: loginItemService.status
+            loginStatus: loginItemService.status,
+            preservePendingDrafts: preservePendingDrafts
         )
     }
 
@@ -450,13 +451,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         do {
             let config = try configStore.importConfig(from: url)
             applySettingsConfig(config)
-            refreshSettingsWindow()
+            refreshSettingsWindow(preservePendingDrafts: false)
         } catch {
             presentError(title: "Could Not Import Config", message: error.localizedDescription)
         }
     }
 
     private func exportConfig() {
+        settingsWindowController?.viewModel.commitAllDrafts()
         guard let config = dashboardModel?.config else { return }
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.json]
@@ -479,7 +481,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard alert.runModal() == .alertFirstButtonReturn else { return }
 
         applySettingsConfig(.default)
-        refreshSettingsWindow()
+        refreshSettingsWindow(preservePendingDrafts: false)
     }
 
     private func presentError(title: String, message: String) {
