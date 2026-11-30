@@ -12,6 +12,10 @@ final class CodexSessionCollector {
     private let sessionsURL: URL
     private let discoveryIntervalSeconds: TimeInterval
     private let initialTailByteLimit: UInt64
+    private let readChunkByteLimit: Int
+    private let maxBufferedLineBytes: Int
+    private(set) var maxObservedReadBytes = 0
+    private(set) var maxObservedBufferBytes = 0
     private var trackedURLs: [URL] = []
     private var states: [URL: FileState] = [:]
     private var lastDiscoveryDate = Date.distantPast
@@ -26,12 +30,16 @@ final class CodexSessionCollector {
         codexHomeURL: URL,
         fileManager: FileManager = .default,
         discoveryIntervalSeconds: TimeInterval = 10,
-        initialTailByteLimit: UInt64 = 2_000_000
+        initialTailByteLimit: UInt64 = 2_000_000,
+        readChunkByteLimit: Int = 65_536,
+        maxBufferedLineBytes: Int = 512_000
     ) {
         self.fileManager = fileManager
         sessionsURL = codexHomeURL.appendingPathComponent("sessions", isDirectory: true)
         self.discoveryIntervalSeconds = discoveryIntervalSeconds
         self.initialTailByteLimit = initialTailByteLimit
+        self.readChunkByteLimit = max(1_024, readChunkByteLimit)
+        self.maxBufferedLineBytes = max(1_024, maxBufferedLineBytes)
     }
 
     func collect(
@@ -128,9 +136,7 @@ final class CodexSessionCollector {
 
         do {
             try handle.seek(toOffset: state.offset)
-            let data = try handle.readToEnd() ?? Data()
-            state.offset += UInt64(data.count)
-            process(data: data, state: &state)
+            try readStreaming(from: handle, state: &state, discardFirstPartialLine: false)
             states[url] = state
         } catch {
             return
@@ -167,23 +173,23 @@ final class CodexSessionCollector {
 
         do {
             if size <= initialTailByteLimit {
-                let data = try handle.readToEnd() ?? Data()
-                state.offset = UInt64(data.count)
-                process(data: data, state: &state)
+                try readStreaming(from: handle, state: &state, discardFirstPartialLine: false)
             } else {
-                let head = try handle.read(upToCount: 65_536) ?? Data()
-                parseCompleteLines(in: head, state: &state, retainTrailingPartial: false)
+                var headBytesRemaining: UInt64 = 65_536
+                while headBytesRemaining > 0 {
+                    let count = Int(min(UInt64(readChunkByteLimit), headBytesRemaining))
+                    guard let chunk = try handle.read(upToCount: count), !chunk.isEmpty else { break }
+                    maxObservedReadBytes = max(maxObservedReadBytes, chunk.count)
+                    headBytesRemaining -= UInt64(chunk.count)
+                    process(chunk: chunk[chunk.startIndex..<chunk.endIndex], state: &state)
+                }
+                state.buffer.removeAll(keepingCapacity: false)
+                state.droppingOversizedLine = false
 
                 let startOffset = size - initialTailByteLimit
                 try handle.seek(toOffset: startOffset)
-                let tail = try handle.readToEnd() ?? Data()
-                state.offset = startOffset + UInt64(tail.count)
-                if let newline = tail.firstIndex(of: 0x0A) {
-                    let afterNewline = tail.index(after: newline)
-                    if afterNewline < tail.endIndex {
-                        process(data: Data(tail[afterNewline...]), state: &state)
-                    }
-                }
+                state.offset = startOffset
+                try readStreaming(from: handle, state: &state, discardFirstPartialLine: true)
             }
         } catch {
             state.offset = size
@@ -194,53 +200,85 @@ final class CodexSessionCollector {
         return state
     }
 
-    private func process(data: Data, state: inout FileState) {
-        guard !data.isEmpty else { return }
-        var slice = data[data.startIndex..<data.endIndex]
-
-        if state.droppingOversizedLine {
-            guard let newline = slice.firstIndex(of: 0x0A) else { return }
-            let afterNewline = slice.index(after: newline)
-            slice = slice[afterNewline..<slice.endIndex]
-            state.droppingOversizedLine = false
-            guard !slice.isEmpty else { return }
-        }
-
-        if state.buffer.isEmpty {
-            parseCompleteLines(in: slice, state: &state, retainTrailingPartial: true)
-        } else {
-            state.buffer.append(contentsOf: slice)
-            let combined = state.buffer
-            parseCompleteLines(in: combined, state: &state, retainTrailingPartial: true)
-        }
-        if state.buffer.count > 1_000_000 {
-            state.buffer.removeAll(keepingCapacity: false)
-            state.droppingOversizedLine = true
+    private func readStreaming(
+        from handle: FileHandle,
+        state: inout FileState,
+        discardFirstPartialLine: Bool
+    ) throws {
+        var discardingFirstLine = discardFirstPartialLine
+        while let chunk = try handle.read(upToCount: readChunkByteLimit), !chunk.isEmpty {
+            maxObservedReadBytes = max(maxObservedReadBytes, chunk.count)
+            state.offset += UInt64(chunk.count)
+            if discardingFirstLine {
+                if let newline = chunk.firstIndex(of: 0x0A) {
+                    discardingFirstLine = false
+                    let afterNewline = chunk.index(after: newline)
+                    if afterNewline < chunk.endIndex {
+                        process(chunk: chunk[afterNewline..<chunk.endIndex], state: &state)
+                    }
+                }
+                continue
+            }
+            process(chunk: chunk[chunk.startIndex..<chunk.endIndex], state: &state)
         }
     }
 
-    private func parseCompleteLines(in data: Data, state: inout FileState, retainTrailingPartial: Bool) {
-        var lineStart = data.startIndex
-        while lineStart < data.endIndex, let newline = data[lineStart..<data.endIndex].firstIndex(of: 0x0A) {
-            var lineEnd = newline
-            if lineEnd > lineStart, data[data.index(before: lineEnd)] == 0x0D {
-                lineEnd = data.index(before: lineEnd)
+    private func process(chunk: Data.SubSequence, state: inout FileState) {
+        var cursor = chunk.startIndex
+        let end = chunk.endIndex
+
+        while cursor < end {
+            if state.droppingOversizedLine {
+                if let newline = chunk[cursor..<end].firstIndex(of: 0x0A) {
+                    cursor = chunk.index(after: newline)
+                    state.droppingOversizedLine = false
+                } else {
+                    return
+                }
+                continue
             }
-            if lineEnd > lineStart {
-                let line = Data(data[lineStart..<lineEnd])
-                parse(line: line, usage: &state.usage)
+
+            if let newline = chunk[cursor..<end].firstIndex(of: 0x0A) {
+                let segment = chunk[cursor..<newline]
+                if state.buffer.isEmpty {
+                    var lineEnd = newline
+                    if lineEnd > cursor, chunk[chunk.index(before: lineEnd)] == 0x0D {
+                        lineEnd = chunk.index(before: lineEnd)
+                    }
+                    if lineEnd > cursor, chunk.distance(from: cursor, to: lineEnd) <= maxBufferedLineBytes {
+                        parse(line: Data(chunk[cursor..<lineEnd]), usage: &state.usage)
+                    }
+                } else {
+                    let totalLength = state.buffer.count + segment.count
+                    if totalLength <= maxBufferedLineBytes + 1 {
+                        state.buffer.append(contentsOf: segment)
+                        maxObservedBufferBytes = max(maxObservedBufferBytes, state.buffer.count)
+                        if state.buffer.last == 0x0D {
+                            state.buffer.removeLast()
+                        }
+                        if !state.buffer.isEmpty && state.buffer.count <= maxBufferedLineBytes {
+                            parse(line: state.buffer, usage: &state.usage)
+                        }
+                    }
+                    state.buffer.removeAll(keepingCapacity: true)
+                }
+                cursor = chunk.index(after: newline)
+            } else {
+                let remaining = chunk[cursor..<end]
+                if state.buffer.count + remaining.count > maxBufferedLineBytes + 1 {
+                    state.buffer.removeAll(keepingCapacity: false)
+                    state.droppingOversizedLine = true
+                } else {
+                    state.buffer.append(contentsOf: remaining)
+                    maxObservedBufferBytes = max(maxObservedBufferBytes, state.buffer.count)
+                }
+                return
             }
-            lineStart = data.index(after: newline)
-        }
-        if retainTrailingPartial, lineStart < data.endIndex {
-            state.buffer = Data(data[lineStart..<data.endIndex])
-        } else {
-            state.buffer = Data()
         }
     }
 
     private func parse(line: Data, usage: inout CodexSessionUsage) {
-        guard line.count <= 512_000,
+        guard line.count <= maxBufferedLineBytes,
               hasSupportedEnvelope(line),
               let object = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
               let type = object["type"] as? String,

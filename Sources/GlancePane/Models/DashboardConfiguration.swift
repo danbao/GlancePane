@@ -153,6 +153,8 @@ struct PagesConfig: Codable, Equatable {
 }
 
 struct PageRotationConfig: Codable, Equatable {
+    static let maxIntervalSeconds: TimeInterval = 86_400
+
     var enabled: Bool
     var intervalSeconds: TimeInterval
 
@@ -162,6 +164,8 @@ struct PageRotationConfig: Codable, Equatable {
         var copy = self
         if !copy.intervalSeconds.isFinite || copy.intervalSeconds < 5 {
             copy.intervalSeconds = Self.default.intervalSeconds
+        } else {
+            copy.intervalSeconds = min(copy.intervalSeconds, Self.maxIntervalSeconds)
         }
         return copy
     }

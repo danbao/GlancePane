@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import OSLog
 
@@ -64,14 +65,12 @@ final class ConfigStore {
             var normalized = config.normalized()
             normalized = migrateLegacyQWeatherKeyIfNeeded(in: normalized)
             if isLegacyConfig {
-                backupLegacyConfig()
+                backupConfig(prefix: "config.legacy-")
             }
             save(normalized)
             return normalized
         } catch {
-            let backup = configURL.deletingLastPathComponent()
-                .appendingPathComponent("config.invalid-\(Int(Date().timeIntervalSince1970)).json")
-            try? SecureFileStore.copy(from: configURL, to: backup, fileManager: fileManager)
+            backupConfig(prefix: "config.invalid-")
             save(.default)
             return .default
         }
@@ -129,10 +128,30 @@ final class ConfigStore {
         return keys.isDisjoint(with: groupedKeys) && !keys.isDisjoint(with: legacyKeys)
     }
 
-    private func backupLegacyConfig() {
-        let backup = configURL.deletingLastPathComponent()
-            .appendingPathComponent("config.legacy-\(Int(Date().timeIntervalSince1970)).json")
-        try? SecureFileStore.copy(from: configURL, to: backup, fileManager: fileManager)
+    private func backupConfig(prefix: String) {
+        let directory = configURL.deletingLastPathComponent()
+        let timestamp = Int(Date().timeIntervalSince1970)
+        for suffix in 0..<1_000 {
+            let fileName = suffix == 0
+                ? "\(prefix)\(timestamp).json"
+                : "\(prefix)\(timestamp)-\(suffix).json"
+            let destination = directory.appendingPathComponent(fileName)
+            do {
+                try SecureFileStore.copy(
+                    from: configURL,
+                    to: destination,
+                    replaceExisting: false,
+                    fileManager: fileManager
+                )
+                return
+            } catch let error as NSError
+                where error.domain == NSPOSIXErrorDomain && error.code == Int(EEXIST) {
+                continue
+            } catch {
+                Self.logger.error("Failed to create config backup: \(error.localizedDescription, privacy: .private)")
+                return
+            }
+        }
     }
 
     func save(_ config: AppConfig) {

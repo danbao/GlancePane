@@ -1,0 +1,660 @@
+import AppKit
+import Darwin
+import Foundation
+
+func issue33RegressionTestCases() -> [TestCase] {
+    [
+        TestCase("issue 33: display resume after hidden cycle does not trigger immediate rest") {
+            try await testDisplayResumeAfterHiddenDoesNotTriggerImmediateRest()
+        },
+        TestCase("issue 33: canceled market refresh cannot overwrite newer cache") {
+            try await testCanceledMarketRefreshCannotOverwriteNewerCache()
+        },
+        TestCase("issue 33: canceled Codex refresh cannot overwrite newer cache") {
+            try await testCanceledCodexRefreshCannotOverwriteNewerCache()
+        },
+        TestCase("issue 33: settings refresh preserves pending drafts and export commits drafts") {
+            try await testSettingsRefreshPreservesPendingDraftsAndExportCommitsDrafts()
+        },
+        TestCase("issue 33: network collector distinguishes counter reset from wrap") {
+            try testNetworkCollectorDistinguishesCounterResetFromWrap()
+        },
+        TestCase("issue 33: custom out-of-range intervals normalize and format safely") {
+            try testCustomOutOfRangeIntervalsNormalizeAndFormatSafely()
+        },
+        TestCase("issue 33: config export supports 214-character and long valid filenames") {
+            try testConfigExportSupportsLongValidFilenames()
+        },
+        TestCase("issue 33: config backups preserve colliding same-second files") {
+            try testConfigBackupsPreserveCollidingSameSecondFiles()
+        },
+        TestCase("issue 33: Codex todayTokens agrees with chart on duplicate date buckets") {
+            try testCodexTodayTokensMatchesChartOnDuplicateBuckets()
+        },
+        TestCase("issue 33: Codex streaming framer is O(N) and session collector bounds reads") {
+            try testCodexStreamingFramerAndSessionCollectorBounds()
+        }
+    ]
+}
+
+@MainActor
+private func testDisplayResumeAfterHiddenDoesNotTriggerImmediateRest() async throws {
+    let dir = try makeIssue33TempDirectory("display-resume")
+    let store = ConfigStore(configDirectoryURL: dir)
+    let sampler = Issue33MockMetricsSampler()
+
+    var currentNow = Date(timeIntervalSince1970: 1_700_000_000)
+    var config = AppConfig.default
+    config.pages.enabled = [.clock]
+    config.market.enabled = false
+    config.agents.codex.enabled = false
+    config.protection.mode = .strong
+    config.protection.rest.afterSeconds = 3
+    config.protection.rest.durationSeconds = 1
+    config.protection.dim.afterSeconds = 60
+
+    let model = DashboardModel(
+        config: config,
+        configStore: store,
+        displayManager: DisplayManager(),
+        metricsService: sampler,
+        now: { currentNow }
+    )
+    defer { model.stop() }
+
+    model.start()
+    try issue33Expect(!model.isResting, "fresh start should not be resting")
+
+    // Exact Issue #33 scenario: hide for 5.3s (> 3s display + 1s rest), then show again.
+    currentNow = currentNow.addingTimeInterval(0.5)
+    model.setPresentationActive(false)
+    currentNow = currentNow.addingTimeInterval(5.3)
+    model.setPresentationActive(true)
+
+    try issue33Expect(!model.isResting, "resuming after a 5.3s hidden interval must not trigger an immediate full rest")
+    try issue33ExpectEqual(model.dimOpacity, 0)
+
+    // Short hide (< rest duration): hidden time must not count toward display cycle time.
+    var shortConfig = config
+    shortConfig.protection.rest.afterSeconds = 3
+    shortConfig.protection.rest.durationSeconds = 10
+    _ = model.apply(config: shortConfig)
+    currentNow = currentNow.addingTimeInterval(2.0)
+    model.setPresentationActive(false)
+    currentNow = currentNow.addingTimeInterval(5.0)
+    model.setPresentationActive(true)
+    try issue33Expect(!model.isResting, "brief hidden time shorter than rest duration must not advance burn-in cycle into rest")
+}
+
+private func testCanceledMarketRefreshCannotOverwriteNewerCache() async throws {
+    let dir = try makeIssue33TempDirectory("market-cache-race")
+    let cacheURL = dir.appendingPathComponent("stock-cache.json")
+
+    let staleSecondGate = Issue33AsyncGate()
+    let staleSecondStarted = Issue33AsyncFlag()
+    let callCounter = Issue33RequestCounter()
+
+    let client = Issue33MockHTTPClient { request in
+        let urlString = request.url?.absoluteString ?? ""
+        if urlString.contains("/v7/finance/quote") {
+            throw URLError(.cannotFindHost)
+        }
+        let callIndex = await callCounter.increment(for: urlString)
+        if urlString.contains("/AAPL?") {
+            let price = callIndex == 1 ? 100.0 : 250.0
+            return try issue33HTTPResponse(for: request, json: issue33YahooChartJSON(symbol: "AAPL", price: price))
+        }
+        if urlString.contains("/NVDA?") {
+            if callIndex == 1 {
+                await staleSecondStarted.mark()
+                // Ignore task cancellation on purpose to simulate late network completion.
+                await staleSecondGate.wait()
+                return try issue33HTTPResponse(for: request, json: issue33YahooChartJSON(symbol: "NVDA", price: 500.0))
+            }
+            return try issue33HTTPResponse(for: request, json: issue33YahooChartJSON(symbol: "NVDA", price: 900.0))
+        }
+        throw URLError(.unsupportedURL)
+    }
+
+    let service = StockService(cacheURL: cacheURL, client: client)
+
+    let staleTask = Task {
+        await service.fetch(symbols: ["AAPL", "NVDA"])
+    }
+    try await issue33Eventually { await staleSecondStarted.value }
+
+    // Cancel stale refresh (as hiding/locking the dashboard does).
+    staleTask.cancel()
+    service.cancelRequests()
+
+    // Resume and run a fresh refresh that writes newer cache data.
+    let freshResult = await service.fetch(symbols: ["AAPL", "NVDA"])
+    guard case .success(let freshQuotes) = freshResult else {
+        throw TestFailure(message: "fresh stock fetch should succeed", file: #fileID, line: #line)
+    }
+    try issue33ExpectEqual(freshQuotes.map(\.price), [250.0, 900.0])
+
+    // Release the canceled request's late completion and wait for it to settle.
+    await staleSecondGate.open()
+    _ = await staleTask.value
+
+    let cachedAfter = service.loadCached(symbols: ["AAPL", "NVDA"])
+    try issue33ExpectEqual(cachedAfter.map(\.symbol), ["AAPL", "NVDA"])
+    try issue33ExpectEqual(cachedAfter.map(\.price), [250.0, 900.0])
+}
+
+private func testCanceledCodexRefreshCannotOverwriteNewerCache() async throws {
+    let dir = try makeIssue33TempDirectory("codex-cache-race")
+    let cacheURL = dir.appendingPathComponent("codex-usage-cache.json")
+    let fakeCLI = dir.appendingPathComponent("codex")
+    try Data("#!/bin/sh\n".utf8).write(to: fakeCLI)
+
+    let staleLimitsGate = Issue33AsyncGate()
+    let staleLimitsStarted = Issue33AsyncFlag()
+    let staleClient = Issue33MockCodexClient(
+        usage: CodexAccountUsage(
+            lifetimeTokens: 111,
+            peakDailyTokens: 111,
+            longestRunningTurnSeconds: 10,
+            currentStreakDays: 1,
+            longestStreakDays: 1,
+            dailyUsage: []
+        ),
+        limitsHandler: {
+            await staleLimitsStarted.mark()
+            await staleLimitsGate.wait()
+            throw CodexAppServerError.notRunning
+        }
+    )
+
+    let freshClient = Issue33MockCodexClient(
+        usage: CodexAccountUsage(
+            lifetimeTokens: 999,
+            peakDailyTokens: 999,
+            longestRunningTurnSeconds: 20,
+            currentStreakDays: 5,
+            longestStreakDays: 5,
+            dailyUsage: []
+        ),
+        limitsHandler: {
+            CodexRateLimits(
+                planType: "pro",
+                isUnlimited: false,
+                hasCredits: true,
+                creditBalance: nil,
+                primary: nil,
+                secondary: nil
+            )
+        }
+    )
+
+    let staleService = CodexUsageService(
+        cacheURL: cacheURL,
+        makeClient: { _ in staleClient },
+        resolveExecutable: { _, _ in fakeCLI }
+    )
+    let freshService = CodexUsageService(
+        cacheURL: cacheURL,
+        makeClient: { _ in freshClient },
+        resolveExecutable: { _, _ in fakeCLI }
+    )
+
+    var config = CodexAgentConfig.default
+    config.enabled = true
+    config.codexHomePath = dir.path
+
+    let staleTask = Task {
+        await staleService.run(config: config) { _ in }
+    }
+    try await issue33Eventually { await staleLimitsStarted.value }
+
+    // Hide/lock cancels and stops the stale Codex service.
+    staleTask.cancel()
+    await staleService.stop()
+
+    // Resume starts a new service instance that writes fresh data to the same cacheURL.
+    let freshUpdated = Issue33AsyncFlag()
+    let freshTask = Task {
+        await freshService.run(config: config) { snapshot in
+            if snapshot.account?.lifetimeTokens == 999 {
+                Task { await freshUpdated.mark() }
+            }
+        }
+    }
+    try await issue33Eventually { await freshUpdated.value }
+    freshTask.cancel()
+    await freshService.stop()
+    await freshTask.value
+
+    // Now let the canceled stale request finish its suspended rate-limit call.
+    await staleLimitsGate.open()
+    await staleTask.value
+
+    let cachedData = try Data(contentsOf: cacheURL)
+    let json = try JSONSerialization.jsonObject(with: cachedData) as? [String: Any]
+    let account = json?["account"] as? [String: Any]
+    let rateLimits = json?["rateLimits"] as? [String: Any]
+    try issue33ExpectEqual((account?["lifetimeTokens"] as? NSNumber)?.int64Value, 999)
+    try issue33ExpectEqual(rateLimits?["planType"] as? String, "pro")
+}
+
+@MainActor
+private func testSettingsRefreshPreservesPendingDraftsAndExportCommitsDrafts() async throws {
+    var savedConfig = AppConfig.default
+    savedConfig.weather.location.name = "Tokyo"
+    savedConfig.market.symbols = ["AAPL"]
+    var exportedLocationName: String?
+
+    let model = SettingsViewModel(
+        config: savedConfig,
+        displays: [],
+        loginStatus: .disabled,
+        onConfigChange: { savedConfig = $0 },
+        onLoginChange: { _ in },
+        onOpenLoginSettings: {},
+        onOpenConfigFolder: {},
+        onImportConfig: {},
+        onExportConfig: { exportedLocationName = savedConfig.weather.location.name },
+        onResetConfig: {}
+    )
+
+    // Edit drafts without submitting.
+    model.draftWeatherLocationName = "San Francisco"
+    model.draftMarketSymbols = "AAPL, NVDA, "
+
+    // Unrelated display availability refresh must preserve pending edits.
+    let newDisplay = DisplayDescriptor(
+        persistentID: "display-new",
+        displayID: 7,
+        name: "Desk Mini",
+        frame: CGRect(x: 0, y: 0, width: 1280, height: 720),
+        scaleFactor: 2,
+        isMain: false
+    )
+    model.refresh(config: savedConfig, displays: [newDisplay], loginStatus: .enabled)
+    try issue33ExpectEqual(model.draftWeatherLocationName, "San Francisco")
+    try issue33ExpectEqual(model.draftMarketSymbols, "AAPL, NVDA, ")
+    try issue33ExpectEqual(model.displays, [newDisplay])
+    try issue33ExpectEqual(model.loginStatus, .enabled)
+
+    // Export in the same tab must commit visible pending edits first.
+    model.exportConfig()
+    try issue33ExpectEqual(exportedLocationName, "San Francisco")
+    try issue33ExpectEqual(savedConfig.market.symbols, ["AAPL", "NVDA"])
+
+    // Explicit full-config replacement (Import / Reset / Reload) resets pending drafts.
+    model.draftWeatherLocationName = "Unsaved City"
+    model.refresh(
+        config: AppConfig.default,
+        displays: [newDisplay],
+        loginStatus: .enabled,
+        preservePendingDrafts: false
+    )
+    try issue33ExpectEqual(model.draftWeatherLocationName, AppConfig.default.weather.location.name)
+}
+
+private func testNetworkCollectorDistinguishesCounterResetFromWrap() throws {
+    let collector = NetworkCollector()
+
+    // Sample 1: 50,000,000 received bytes at t = 100s.
+    let first = collector.sampleSpeed(
+        from: NetworkByteSample(
+            interface: "en0",
+            countersByInterface: ["en0": InterfaceByteCounters(received: 50_000_000, sent: 10_000_000)],
+            capturedAtUptime: 100.0
+        )
+    )
+    try issue33ExpectEqual(first.down, 0)
+    try issue33ExpectEqual(first.up, 0)
+
+    // Sample 2: counter resets to 0 one second later (must NOT report ~4.24 GB/s).
+    let afterReset = collector.sampleSpeed(
+        from: NetworkByteSample(
+            interface: "en0",
+            countersByInterface: ["en0": InterfaceByteCounters(received: 0, sent: 0)],
+            capturedAtUptime: 101.0
+        )
+    )
+    try issue33ExpectEqual(afterReset.down, 0)
+    try issue33ExpectEqual(afterReset.up, 0)
+
+    // Sample 3 & 4: real 32-bit wrap across UInt32.max still reports exact delta.
+    _ = collector.sampleSpeed(
+        from: NetworkByteSample(
+            interface: "en0",
+            countersByInterface: ["en0": InterfaceByteCounters(received: UInt32.max - 500, sent: 0)],
+            capturedAtUptime: 102.0
+        )
+    )
+    let afterWrap = collector.sampleSpeed(
+        from: NetworkByteSample(
+            interface: "en0",
+            countersByInterface: ["en0": InterfaceByteCounters(received: 1_500, sent: 400)],
+            capturedAtUptime: 103.0
+        )
+    )
+    try issue33ExpectEqual(afterWrap.down, 2_001)
+    try issue33ExpectEqual(afterWrap.up, 400)
+
+    // Reset to zero from a high counter far below UInt32.max also yields 0.
+    try issue33ExpectEqual(NetworkCollector.byteDelta(current: 0, previous: 3_500_000_000, elapsed: 1.0), 0)
+}
+
+@MainActor
+private func testCustomOutOfRangeIntervalsNormalizeAndFormatSafely() throws {
+    let hugeRotation = PageRotationConfig(enabled: true, intervalSeconds: 1e30).normalized()
+    try issue33ExpectEqual(hugeRotation.intervalSeconds, PageRotationConfig.maxIntervalSeconds)
+
+    let hugeProcess = ProcessMonitoringConfig(enabled: true, refreshIntervalSeconds: 1e30, limit: 5).normalized()
+    try issue33ExpectEqual(hugeProcess.refreshIntervalSeconds, ProcessMonitoringConfig.maxRefreshIntervalSeconds)
+
+    // Direct formatting must never trap even for unnormalized out-of-Int-range doubles.
+    try issue33ExpectEqual(SettingsViewModel.formattedCustomInterval(45), "Custom (45s)")
+    try issue33Expect(SettingsViewModel.formattedCustomInterval(1e30).hasPrefix("Custom ("), "huge finite value should format safely")
+    try issue33Expect(SettingsViewModel.formattedCustomInterval(Double.greatestFiniteMagnitude).hasPrefix("Custom ("), "greatestFiniteMagnitude should format safely")
+    try issue33Expect(SettingsViewModel.formattedCustomInterval(Double(Int.max)).hasPrefix("Custom ("), "Double(Int.max) should format safely")
+    try issue33ExpectEqual(SettingsViewModel.formattedCustomInterval(.nan), "Custom")
+    try issue33ExpectEqual(SettingsViewModel.formattedCustomInterval(.infinity), "Custom")
+}
+
+private func testConfigExportSupportsLongValidFilenames() throws {
+    let dir = try makeIssue33TempDirectory("long-export-name")
+    let store = ConfigStore(configDirectoryURL: dir.appendingPathComponent("config-dir", isDirectory: true))
+    let exportDir = dir.appendingPathComponent("exports", isDirectory: true)
+    try FileManager.default.createDirectory(at: exportDir, withIntermediateDirectories: true)
+
+    let name214 = String(repeating: "a", count: 209) + ".json"
+    try issue33ExpectEqual(name214.utf8.count, 214)
+    let target214 = exportDir.appendingPathComponent(name214)
+
+    try store.export(.default, to: target214)
+    try issue33Expect(FileManager.default.fileExists(atPath: target214.path), "214-char export should succeed")
+    let imported = try store.importConfig(from: target214)
+    try issue33ExpectEqual(imported.schemaVersion, AppConfig.default.schemaVersion)
+
+    let attrs = try FileManager.default.attributesOfItem(atPath: target214.path)
+    let mode = (attrs[.posixPermissions] as? NSNumber)?.intValue ?? 0
+    try issue33ExpectEqual(mode & 0o777, 0o600)
+
+    let name240 = String(repeating: "b", count: 235) + ".json"
+    let target240 = exportDir.appendingPathComponent(name240)
+    try store.export(.default, to: target240)
+    try issue33Expect(FileManager.default.fileExists(atPath: target240.path), "240-char export should succeed")
+}
+
+private func testConfigBackupsPreserveCollidingSameSecondFiles() throws {
+    let dir = try makeIssue33TempDirectory("backup-collisions")
+    let store = ConfigStore(configDirectoryURL: dir)
+
+    // Two invalid configs loaded within the same second must create two distinct backups.
+    try SecureFileStore.write(Data("{bad-first".utf8), to: store.configURL)
+    _ = store.load()
+    try SecureFileStore.write(Data("{bad-second".utf8), to: store.configURL)
+    _ = store.load()
+
+    let names = try FileManager.default.contentsOfDirectory(atPath: dir.path)
+    let invalidBackups = names.filter { $0.hasPrefix("config.invalid-") }.sorted()
+    try issue33ExpectEqual(invalidBackups.count, 2)
+    let contents = Set(try invalidBackups.map {
+        try String(contentsOf: dir.appendingPathComponent($0), encoding: .utf8)
+    })
+    try issue33ExpectEqual(contents, Set(["{bad-first", "{bad-second"]))
+
+    // Direct SecureFileStore.copy must refuse to overwrite an existing destination by default.
+    let src = dir.appendingPathComponent("src.txt")
+    let dst = dir.appendingPathComponent("dst.txt")
+    try SecureFileStore.write(Data("original".utf8), to: dst)
+    try SecureFileStore.write(Data("replacement".utf8), to: src)
+    var threwEExist = false
+    do {
+        try SecureFileStore.copy(from: src, to: dst)
+    } catch let error as NSError {
+        threwEExist = (error.domain == NSPOSIXErrorDomain && error.code == Int(EEXIST))
+    }
+    try issue33Expect(threwEExist, "SecureFileStore.copy must fail with EEXIST instead of overwriting")
+    try issue33ExpectEqual(try String(contentsOf: dst, encoding: .utf8), "original")
+}
+
+private func testCodexTodayTokensMatchesChartOnDuplicateBuckets() throws {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+    let now = calendar.date(from: DateComponents(year: 2026, month: 11, day: 30, hour: 12))!
+    let todayKey = CodexDailyUsage.dateKey(for: now, calendar: calendar)
+
+    let account = CodexAccountUsage(
+        lifetimeTokens: 1_000,
+        peakDailyTokens: 500,
+        longestRunningTurnSeconds: 60,
+        currentStreakDays: 2,
+        longestStreakDays: 3,
+        dailyUsage: [
+            CodexDailyUsage(date: todayKey, tokens: 200),
+            CodexDailyUsage(date: todayKey, tokens: 150)
+        ]
+    )
+
+    let todayTotal = account.todayTokens(now: now, calendar: calendar)
+    let chartToday = account.recentDailyUsage(days: 3, now: now, calendar: calendar).last?.tokens
+    try issue33ExpectEqual(todayTotal, 350)
+    try issue33ExpectEqual(chartToday, 350)
+}
+
+private func testCodexStreamingFramerAndSessionCollectorBounds() throws {
+    // Part A: CodexLineFramer scans a 512 KiB chunked line in strictly O(N) (no rescanning).
+    var framer = CodexLineFramer(maxBufferBytes: 1_024 * 1_024)
+    let chunkSize = 4_096
+    let chunkCount = 128 // 512 KiB
+    let chunk = Data(repeating: 0x61, count: chunkSize)
+    for _ in 0..<chunkCount {
+        let emitted = try framer.append(chunk)
+        try issue33Expect(emitted.isEmpty, "unfinished line chunks should not emit lines early")
+    }
+    let finalLines = try framer.append(Data([0x0A]))
+    try issue33ExpectEqual(finalLines.count, 1)
+    try issue33ExpectEqual(finalLines[0].count, chunkSize * chunkCount)
+    try issue33ExpectEqual(framer.totalBytesScanned, chunkSize * chunkCount + 1)
+
+    var smallFramer = CodexLineFramer(maxBufferBytes: 128)
+    var threwOverflow = false
+    do {
+        _ = try smallFramer.append(Data(repeating: 0x62, count: 129))
+    } catch {
+        threwOverflow = true
+    }
+    try issue33Expect(threwOverflow, "framer must reject lines exceeding maxBufferBytes")
+
+    // Part B: CodexSessionCollector streams with explicit per-read and per-line bounds.
+    let dir = try makeIssue33TempDirectory("codex-session-bounds")
+    let sessionsDir = dir.appendingPathComponent("sessions/2026/11/30", isDirectory: true)
+    try FileManager.default.createDirectory(at: sessionsDir, withIntermediateDirectories: true)
+    let sessionFile = sessionsDir.appendingPathComponent("rollout-large.jsonl")
+
+    let now = Date()
+    let timestamp = ISO8601DateFormatter().string(from: now)
+    let metaLine = "{\"timestamp\":\"\(timestamp)\",\"type\":\"session_meta\",\"payload\":{\"id\":\"sess-large\",\"cwd\":\"/tmp/demo\"}}\n"
+    let oversizedLine = "{\"timestamp\":\"\(timestamp)\",\"type\":\"response_item\",\"payload\":\"" + String(repeating: "x", count: 1_500_000) + "\"}\n"
+    let tokenLine1 = "{\"timestamp\":\"\(timestamp)\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"model_context_window\":200000,\"last_token_usage\":{\"total_tokens\":4000,\"input_tokens\":3000,\"cached_input_tokens\":1000,\"output_tokens\":1000,\"reasoning_output_tokens\":200},\"total_token_usage\":{\"total_tokens\":12000}}}}\n"
+
+    var initialData = Data(metaLine.utf8)
+    initialData.append(Data(oversizedLine.utf8))
+    initialData.append(Data(tokenLine1.utf8))
+    try initialData.write(to: sessionFile)
+
+    let readChunkLimit = 16_384
+    let lineBufferLimit = 65_536
+    let collector = CodexSessionCollector(
+        codexHomeURL: dir,
+        discoveryIntervalSeconds: 0,
+        initialTailByteLimit: 4_000_000,
+        readChunkByteLimit: readChunkLimit,
+        maxBufferedLineBytes: lineBufferLimit
+    )
+
+    let firstSessions = collector.collect(limit: 3, showProjectNames: true, now: now)
+    try issue33ExpectEqual(firstSessions.count, 1)
+    try issue33ExpectEqual(firstSessions[0].id, "sess-large")
+    try issue33ExpectEqual(firstSessions[0].sessionTotalTokens, 12_000)
+    try issue33Expect(collector.maxObservedReadBytes <= readChunkLimit, "per-read allocation \(collector.maxObservedReadBytes) exceeded \(readChunkLimit)")
+    try issue33Expect(collector.maxObservedBufferBytes <= lineBufferLimit + 1, "line buffer \(collector.maxObservedBufferBytes) exceeded \(lineBufferLimit + 1)")
+
+    // Append another large oversized line + updated token_count to test incremental update() streaming bound.
+    let tokenLine2 = "{\"timestamp\":\"\(timestamp)\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"model_context_window\":200000,\"last_token_usage\":{\"total_tokens\":6000,\"input_tokens\":4500,\"cached_input_tokens\":1500,\"output_tokens\":1500,\"reasoning_output_tokens\":300},\"total_token_usage\":{\"total_tokens\":25000}}}}\n"
+    let handle = try FileHandle(forWritingTo: sessionFile)
+    defer { try? handle.close() }
+    _ = try handle.seekToEnd()
+    try handle.write(contentsOf: Data(oversizedLine.utf8))
+    try handle.write(contentsOf: Data(tokenLine2.utf8))
+
+    let secondSessions = collector.collect(limit: 3, showProjectNames: true, now: now)
+    try issue33ExpectEqual(secondSessions.count, 1)
+    try issue33ExpectEqual(secondSessions[0].sessionTotalTokens, 25_000)
+    try issue33Expect(collector.maxObservedReadBytes <= readChunkLimit, "incremental read allocation exceeded \(readChunkLimit)")
+    try issue33Expect(collector.maxObservedBufferBytes <= lineBufferLimit + 1, "incremental line buffer exceeded \(lineBufferLimit + 1)")
+}
+
+private actor Issue33AsyncGate {
+    private var isOpen = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func wait() async {
+        if isOpen { return }
+        await withCheckedContinuation { continuation in
+            waiters.append(continuation)
+        }
+    }
+
+    func open() {
+        isOpen = true
+        let pending = waiters
+        waiters.removeAll()
+        for continuation in pending {
+            continuation.resume()
+        }
+    }
+}
+
+private actor Issue33AsyncFlag {
+    private(set) var value = false
+    func mark() { value = true }
+}
+
+private actor Issue33RequestCounter {
+    private var counts: [String: Int] = [:]
+    func increment(for key: String) -> Int {
+        let next = (counts[key] ?? 0) + 1
+        counts[key] = next
+        return next
+    }
+}
+
+private final class Issue33MockHTTPClient: HTTPClient {
+    private let handler: (URLRequest) async throws -> (Data, URLResponse)
+
+    init(handler: @escaping (URLRequest) async throws -> (Data, URLResponse)) {
+        self.handler = handler
+    }
+
+    func data(for request: URLRequest) async throws -> (Data, URLResponse) {
+        try await handler(request)
+    }
+}
+
+private actor Issue33MockMetricsSampler: SystemMetricsSampling {
+    func sample(config: AppConfig, force: Bool, at sampledAt: Date) async -> SystemSnapshot {
+        var snap = SystemSnapshot.empty
+        snap.timestamp = sampledAt
+        return snap
+    }
+
+    func handleSystemWake() async {}
+}
+
+private final class Issue33MockCodexClient: CodexAccountFetching {
+    private let usage: CodexAccountUsage
+    private let limitsHandler: () async throws -> CodexRateLimits
+
+    init(
+        usage: CodexAccountUsage,
+        limitsHandler: @escaping () async throws -> CodexRateLimits
+    ) {
+        self.usage = usage
+        self.limitsHandler = limitsHandler
+    }
+
+    func start() async throws {}
+    func fetchUsage() async throws -> CodexAccountUsage { usage }
+    func fetchRateLimits() async throws -> CodexRateLimits { try await limitsHandler() }
+    func stop() async {}
+}
+
+private func issue33YahooChartJSON(symbol: String, price: Double) -> String {
+    """
+    {
+      "chart": {
+        "result": [
+          {
+            "meta": {
+              "symbol": "\(symbol)",
+              "shortName": "\(symbol)",
+              "currency": "USD",
+              "marketState": "REGULAR",
+              "regularMarketPrice": \(price),
+              "chartPreviousClose": \(price - 1)
+            }
+          }
+        ]
+      }
+    }
+    """
+}
+
+private func issue33HTTPResponse(for request: URLRequest, json: String, statusCode: Int = 200) throws -> (Data, URLResponse) {
+    guard let url = request.url,
+          let response = HTTPURLResponse(url: url, statusCode: statusCode, httpVersion: nil, headerFields: nil) else {
+        throw URLError(.badURL)
+    }
+    return (Data(json.utf8), response)
+}
+
+private func makeIssue33TempDirectory(_ label: String) throws -> URL {
+    let url = FileManager.default.temporaryDirectory
+        .appendingPathComponent("glancepane-issue33-\(label)-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+    return url
+}
+
+private func issue33Eventually(
+    timeoutSeconds: TimeInterval = 2.0,
+    condition: @MainActor () async -> Bool
+) async throws {
+    let deadline = Date().addingTimeInterval(timeoutSeconds)
+    while Date() < deadline {
+        if await condition() {
+            return
+        }
+        try await Task.sleep(nanoseconds: 15_000_000)
+    }
+    throw TestFailure(message: "condition did not become true before timeout", file: #fileID, line: #line)
+}
+
+private func issue33Expect(
+    _ condition: @autoclosure () -> Bool,
+    _ message: String,
+    file: String = #fileID,
+    line: Int = #line
+) throws {
+    if !condition() {
+        throw TestFailure(message: message, file: file, line: line)
+    }
+}
+
+private func issue33ExpectEqual<T: Equatable>(
+    _ lhs: T,
+    _ rhs: T,
+    file: String = #fileID,
+    line: Int = #line
+) throws {
+    if lhs != rhs {
+        throw TestFailure(message: "expected \(lhs) to equal \(rhs)", file: file, line: line)
+    }
+}

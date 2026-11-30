@@ -51,7 +51,7 @@ actor CodexAppServerClient: CodexAccountFetching {
     private var outputHandle: FileHandle?
     private var readerTask: Task<Void, Never>?
     private var readerGeneration: UUID?
-    private var readBuffer = Data()
+    private var lineFramer = CodexLineFramer(maxBufferBytes: CodexAppServerClient.maxReadBufferBytes)
     private var pending: [Int: PendingRequest] = [:]
     private var nextRequestID = 0
 
@@ -84,7 +84,7 @@ actor CodexAppServerClient: CodexAccountFetching {
         self.process = process
         inputHandle = inputPipe.fileHandleForWriting
         outputHandle = outputPipe.fileHandleForReading
-        readBuffer.removeAll(keepingCapacity: true)
+        lineFramer.reset(keepingCapacity: true)
 
         do {
             try process.run()
@@ -148,7 +148,7 @@ actor CodexAppServerClient: CodexAccountFetching {
         try? outputHandle?.close()
         inputHandle = nil
         outputHandle = nil
-        readBuffer.removeAll(keepingCapacity: false)
+        lineFramer.reset(keepingCapacity: false)
 
         if let process, process.isRunning {
             process.terminationHandler = nil
@@ -248,32 +248,13 @@ actor CodexAppServerClient: CodexAccountFetching {
 
     private func consume(_ data: Data, readerGeneration generation: UUID) {
         guard readerGeneration == generation else { return }
-        readBuffer.append(data)
-        if readBuffer.count > Self.maxReadBufferBytes {
-            readBuffer.removeAll(keepingCapacity: false)
-            readerDidFail(CodexAppServerError.invalidResponse, generation: generation)
-            return
-        }
-
-        var lineStart = readBuffer.startIndex
-        let end = readBuffer.endIndex
-        while lineStart < end, let newline = readBuffer[lineStart..<end].firstIndex(of: 0x0A) {
-            var lineEnd = newline
-            if lineEnd > lineStart, readBuffer[readBuffer.index(before: lineEnd)] == 0x0D {
-                lineEnd = readBuffer.index(before: lineEnd)
+        do {
+            let lines = try lineFramer.append(data)
+            for line in lines {
+                consumeLine(line)
             }
-            if lineEnd > lineStart {
-                consumeLine(Data(readBuffer[lineStart..<lineEnd]))
-            }
-            lineStart = readBuffer.index(after: newline)
-        }
-
-        if lineStart > readBuffer.startIndex {
-            if lineStart < end {
-                readBuffer = Data(readBuffer[lineStart..<end])
-            } else {
-                readBuffer.removeAll(keepingCapacity: true)
-            }
+        } catch {
+            readerDidFail(error, generation: generation)
         }
     }
 
@@ -346,6 +327,67 @@ actor CodexAppServerClient: CodexAccountFetching {
             request.timeoutTask.cancel()
             request.continuation.resume(throwing: error)
         }
+    }
+}
+
+struct CodexLineFramer {
+    let maxBufferBytes: Int
+    private var buffer = Data()
+    private var scannedCount = 0
+    private(set) var totalBytesScanned = 0
+
+    init(maxBufferBytes: Int = 16 * 1_024 * 1_024) {
+        self.maxBufferBytes = maxBufferBytes
+    }
+
+    var bufferedByteCount: Int { buffer.count }
+
+    mutating func reset(keepingCapacity: Bool = false) {
+        buffer.removeAll(keepingCapacity: keepingCapacity)
+        scannedCount = 0
+    }
+
+    mutating func append(_ chunk: Data) throws -> [Data] {
+        guard !chunk.isEmpty else { return [] }
+        if buffer.count + chunk.count > maxBufferBytes {
+            reset(keepingCapacity: false)
+            throw CodexAppServerError.invalidResponse
+        }
+
+        buffer.append(chunk)
+        var lines: [Data] = []
+        var lineStart = buffer.startIndex
+        var searchStart = buffer.index(buffer.startIndex, offsetBy: scannedCount)
+        let end = buffer.endIndex
+
+        while searchStart < end {
+            let searchSlice = buffer[searchStart..<end]
+            if let newline = searchSlice.firstIndex(of: 0x0A) {
+                totalBytesScanned += buffer.distance(from: searchStart, to: buffer.index(after: newline))
+                var lineEnd = newline
+                if lineEnd > lineStart, buffer[buffer.index(before: lineEnd)] == 0x0D {
+                    lineEnd = buffer.index(before: lineEnd)
+                }
+                if lineEnd > lineStart {
+                    lines.append(Data(buffer[lineStart..<lineEnd]))
+                }
+                lineStart = buffer.index(after: newline)
+                searchStart = lineStart
+            } else {
+                totalBytesScanned += buffer.distance(from: searchStart, to: end)
+                searchStart = end
+            }
+        }
+
+        if lineStart > buffer.startIndex {
+            if lineStart < end {
+                buffer = Data(buffer[lineStart..<end])
+            } else {
+                buffer.removeAll(keepingCapacity: true)
+            }
+        }
+        scannedCount = buffer.count
+        return lines
     }
 }
 

@@ -53,6 +53,7 @@ actor CodexUsageService {
     private let makeClient: ClientFactory
     private let resolveExecutable: ExecutableResolver
     private var activeClient: CodexAccountFetching?
+    private var activeCacheEpoch: Int?
     private var stopRequested = false
 
     init(
@@ -71,15 +72,26 @@ actor CodexUsageService {
         config: CodexAgentConfig,
         onUpdate: @escaping @MainActor (CodexUsageSnapshot) -> Void
     ) async {
+        guard !Task.isCancelled else { return }
         stopRequested = false
         var snapshot = loadCachedSnapshot() ?? .empty
 
         guard config.enabled else {
             snapshot.status = .disabled
             snapshot.message = nil
+            guard !Task.isCancelled && !stopRequested else { return }
             await onUpdate(snapshot)
             return
         }
+
+        let cacheEpoch = await CodexCacheCoordinator.shared.claimEpoch(for: cacheURL)
+        activeCacheEpoch = cacheEpoch
+        defer {
+            if activeCacheEpoch == cacheEpoch {
+                activeCacheEpoch = nil
+            }
+        }
+        guard !Task.isCancelled && !stopRequested else { return }
 
         let codexHomeURL = CodexExecutableResolver.codexHomeURL(configuredPath: config.codexHomePath)
         let collector = CodexSessionCollector(codexHomeURL: codexHomeURL, fileManager: fileManager)
@@ -91,6 +103,7 @@ actor CodexUsageService {
                 )
                 snapshot.status = snapshot.account == nil ? .setup : .cached
                 snapshot.message = "Codex CLI not found"
+                guard !Task.isCancelled && !stopRequested else { break }
                 await onUpdate(snapshot)
                 do {
                     try await Task.sleep(nanoseconds: 2_000_000_000)
@@ -124,6 +137,7 @@ actor CodexUsageService {
                         client = created
                         activeClient = created
                         try await created.start()
+                        guard !Task.isCancelled && !stopRequested else { break }
                     }
 
                     var successfulRequests = 0
@@ -133,24 +147,34 @@ actor CodexUsageService {
                     if usageDue, let client {
                         do {
                             snapshot.account = try await client.fetchUsage()
+                            guard !Task.isCancelled && !stopRequested else { break }
                             lastUsageRefresh = now
                             successfulRequests += 1
+                        } catch is CancellationError {
+                            break
                         } catch {
+                            guard !Task.isCancelled && !stopRequested else { break }
                             errors.append(error)
                             usageFailed = true
                         }
                     }
+                    guard !Task.isCancelled && !stopRequested else { break }
                     if limitsDue, let client {
                         do {
                             snapshot.rateLimits = try await client.fetchRateLimits()
+                            guard !Task.isCancelled && !stopRequested else { break }
                             lastLimitsRefresh = now
                             successfulRequests += 1
+                        } catch is CancellationError {
+                            break
                         } catch {
+                            guard !Task.isCancelled && !stopRequested else { break }
                             errors.append(error)
                             limitsFailed = true
                         }
                     }
 
+                    guard !Task.isCancelled && !stopRequested else { break }
                     if successfulRequests > 0 {
                         if usageFailed { lastUsageRefresh = now }
                         if limitsFailed { lastLimitsRefresh = now }
@@ -159,14 +183,17 @@ actor CodexUsageService {
                         snapshot.updatedAt = now
                         failureCount = 0
                         nextConnectionAttempt = .distantPast
-                        saveCache(snapshot)
+                        await saveCache(snapshot, epoch: cacheEpoch)
                     } else if let error = errors.first {
                         throw error
                     }
+                } catch is CancellationError {
+                    break
                 } catch {
                     if let client { await client.stop() }
                     client = nil
                     activeClient = nil
+                    guard !Task.isCancelled && !stopRequested else { break }
                     failureCount += 1
                     let delays: [TimeInterval] = [5, 15, 60]
                     let delay = delays[min(failureCount - 1, delays.count - 1)]
@@ -176,6 +203,7 @@ actor CodexUsageService {
                 }
             }
 
+            guard !Task.isCancelled && !stopRequested else { break }
             await onUpdate(snapshot)
             do {
                 try await Task.sleep(nanoseconds: 2_000_000_000)
@@ -190,6 +218,9 @@ actor CodexUsageService {
 
     func stop() async {
         stopRequested = true
+        if let epoch = activeCacheEpoch {
+            CodexCacheCoordinator.shared.invalidate(epoch: epoch, for: cacheURL)
+        }
         if let activeClient { await activeClient.stop() }
         activeClient = nil
     }
@@ -207,7 +238,8 @@ actor CodexUsageService {
         )
     }
 
-    private func saveCache(_ snapshot: CodexUsageSnapshot) {
+    private func saveCache(_ snapshot: CodexUsageSnapshot, epoch: Int) async {
+        guard !Task.isCancelled && !stopRequested else { return }
         let cache = AccountCache(
             account: snapshot.account,
             rateLimits: snapshot.rateLimits,
@@ -216,13 +248,66 @@ actor CodexUsageService {
         do {
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            try SecureFileStore.write(
-                encoder.encode(cache),
+            let data = try encoder.encode(cache)
+            try await CodexCacheCoordinator.shared.write(
+                data,
                 to: cacheURL,
+                epoch: epoch,
                 fileManager: fileManager
             )
         } catch {
             Self.logger.error("Failed to cache Codex usage: \(error.localizedDescription, privacy: .private)")
+        }
+    }
+}
+
+private final class CodexCacheCoordinator: @unchecked Sendable {
+    static let shared = CodexCacheCoordinator()
+
+    private let queue = DispatchQueue(label: "dev.danbao.glancepane.codex-cache", qos: .utility)
+    private var epochsByPath: [String: Int] = [:]
+
+    func claimEpoch(for url: URL) async -> Int {
+        let key = url.standardizedFileURL.path
+        return await withCheckedContinuation { continuation in
+            queue.async {
+                let next = (self.epochsByPath[key] ?? 0) &+ 1
+                self.epochsByPath[key] = next
+                continuation.resume(returning: next)
+            }
+        }
+    }
+
+    func invalidate(epoch: Int, for url: URL) {
+        let key = url.standardizedFileURL.path
+        queue.async {
+            if self.epochsByPath[key] == epoch {
+                self.epochsByPath[key] = epoch &+ 1
+            }
+        }
+    }
+
+    func write(
+        _ data: Data,
+        to url: URL,
+        epoch: Int,
+        fileManager: FileManager
+    ) async throws {
+        guard !Task.isCancelled else { return }
+        let key = url.standardizedFileURL.path
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            queue.async {
+                guard self.epochsByPath[key] == epoch else {
+                    continuation.resume()
+                    return
+                }
+                do {
+                    try SecureFileStore.write(data, to: url, fileManager: fileManager)
+                    continuation.resume()
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
         }
     }
 }

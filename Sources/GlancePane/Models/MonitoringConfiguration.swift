@@ -141,6 +141,8 @@ struct HistoryConfig: Codable, Equatable {
 }
 
 struct ProcessMonitoringConfig: Codable, Equatable {
+    static let maxRefreshIntervalSeconds: TimeInterval = 3_600
+
     var enabled: Bool
     var refreshIntervalSeconds: TimeInterval
     var limit: Int
@@ -151,6 +153,8 @@ struct ProcessMonitoringConfig: Codable, Equatable {
         var copy = self
         if !copy.refreshIntervalSeconds.isFinite || copy.refreshIntervalSeconds < 2 {
             copy.refreshIntervalSeconds = Self.default.refreshIntervalSeconds
+        } else {
+            copy.refreshIntervalSeconds = min(copy.refreshIntervalSeconds, Self.maxRefreshIntervalSeconds)
         }
         copy.limit = min(10, max(1, copy.limit))
         return copy

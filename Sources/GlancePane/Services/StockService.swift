@@ -6,9 +6,11 @@ final class StockService {
 
     private let cacheURL: URL
     private let client: HTTPClient
+    private let persistence: Persistence
 
     init(cacheURL: URL, client: HTTPClient? = nil) {
         self.cacheURL = cacheURL
+        self.persistence = Persistence(cacheURL: cacheURL)
 
         if let client {
             self.client = client
@@ -22,6 +24,10 @@ final class StockService {
             ]
             self.client = URLSessionHTTPClient(configuration: config)
         }
+    }
+
+    func cancelRequests() {
+        persistence.cancelRequests()
     }
 
     func loadCached(symbols: [String]) -> [StockQuote] {
@@ -39,6 +45,14 @@ final class StockService {
     }
 
     func fetch(symbols: [String]) async -> Result<[StockQuote], StockFetchError> {
+        guard !Task.isCancelled else {
+            return .failure(.network("Stock refresh cancelled"))
+        }
+        let generation = await persistence.beginRequest()
+        guard !Task.isCancelled else {
+            return .failure(.network("Stock refresh cancelled"))
+        }
+
         let normalized = normalizedSymbols(symbols)
 
         guard !normalized.isEmpty else {
@@ -53,12 +67,24 @@ final class StockService {
             for quote in try await fetchYahooBatchQuotes(symbols: normalized) {
                 liveBySymbol[quote.symbol] = quote
             }
+        } catch is CancellationError {
+            return .failure(.network("Stock refresh cancelled"))
         } catch {
+            if Task.isCancelled {
+                return .failure(.network("Stock refresh cancelled"))
+            }
             errors.append(error.localizedDescription)
+        }
+
+        guard !Task.isCancelled else {
+            return .failure(.network("Stock refresh cancelled"))
         }
 
         let missingSymbols = normalized.filter { liveBySymbol[$0] == nil }
         let fallbackResults = await fetchYahooChartQuotesIndividually(symbols: missingSymbols)
+        guard !Task.isCancelled else {
+            return .failure(.network("Stock refresh cancelled"))
+        }
         for result in fallbackResults {
             if let quote = result.quote {
                 liveBySymbol[result.symbol] = quote
@@ -82,7 +108,10 @@ final class StockService {
             return .failure(.usingCache(quotes, errors.first ?? "Live stock data unavailable"))
         }
 
-        writeCache(StockSnapshot(quotes: quotes, fetchedAt: Date()))
+        guard !Task.isCancelled else {
+            return .failure(.network("Stock refresh cancelled"))
+        }
+        await persistence.writeCache(StockSnapshot(quotes: quotes, fetchedAt: Date()), generation: generation)
         return .success(quotes)
     }
 
@@ -94,6 +123,7 @@ final class StockService {
     }
 
     private func fetchYahooBatchQuotes(symbols: [String]) async throws -> [StockQuote] {
+        try Task.checkCancellation()
         var components = URLComponents(string: "https://query1.finance.yahoo.com/v7/finance/quote")
         components?.queryItems = [
             URLQueryItem(name: "symbols", value: symbols.joined(separator: ","))
@@ -143,8 +173,8 @@ final class StockService {
         await withTaskGroup(of: StockChartFetchResult.self) { group in
             for symbol in symbols {
                 group.addTask { [weak self] in
-                    guard let self else {
-                        return StockChartFetchResult(symbol: symbol, quote: nil, errorMessage: "Service unavailable")
+                    guard !Task.isCancelled, let self else {
+                        return StockChartFetchResult(symbol: symbol, quote: nil, errorMessage: "Stock refresh cancelled")
                     }
                     do {
                         let quote = try await self.fetchYahooChartQuote(symbol: symbol)
@@ -164,6 +194,7 @@ final class StockService {
     }
 
     private func fetchYahooChartQuote(symbol: String) async throws -> StockQuote {
+        try Task.checkCancellation()
         var allowed = CharacterSet.urlPathAllowed
         allowed.remove(charactersIn: "/")
         let encodedSymbol = symbol.addingPercentEncoding(withAllowedCharacters: allowed) ?? symbol
@@ -172,6 +203,7 @@ final class StockService {
         }
 
         let (data, response) = try await client.data(for: URLRequest(url: url))
+        try Task.checkCancellation()
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             throw URLError(.badServerResponse)
         }
@@ -204,13 +236,43 @@ final class StockService {
         return try? JSONDecoder().decode(StockSnapshot.self, from: data)
     }
 
-    private func writeCache(_ snapshot: StockSnapshot) {
-        do {
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            try SecureFileStore.write(encoder.encode(snapshot), to: cacheURL)
-        } catch {
-            Self.logger.error("Failed to write stock cache: \(error.localizedDescription, privacy: .private)")
+    private final class Persistence: @unchecked Sendable {
+        private let queue = DispatchQueue(label: "dev.danbao.glancepane.stock-cache", qos: .utility)
+        private let cacheURL: URL
+        private var generation = 0
+
+        init(cacheURL: URL) { self.cacheURL = cacheURL }
+
+        func cancelRequests() {
+            queue.async { self.generation &+= 1 }
+        }
+
+        func beginRequest() async -> Int {
+            await withCheckedContinuation { continuation in
+                queue.async {
+                    self.generation &+= 1
+                    continuation.resume(returning: self.generation)
+                }
+            }
+        }
+
+        func writeCache(_ snapshot: StockSnapshot, generation: Int) async {
+            guard !Task.isCancelled else { return }
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                queue.async {
+                    defer { continuation.resume() }
+                    guard generation == self.generation else { return }
+                    do {
+                        let encoder = JSONEncoder()
+                        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                        try SecureFileStore.write(encoder.encode(snapshot), to: self.cacheURL)
+                    } catch {
+                        StockService.logger.error(
+                            "Failed to write stock cache: \(error.localizedDescription, privacy: .private)"
+                        )
+                    }
+                }
+            }
         }
     }
 }

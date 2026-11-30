@@ -55,7 +55,9 @@ final class DashboardModel: ObservableObject {
     private var latestNetworkLatency: Double?
     private var isStarted = false
     private var isPresentationActive = true
+    private var presentationPausedAt: Date?
     private var lastPublishedClockMinute: Int?
+    private let now: @MainActor () -> Date
     private var lastActivityDate = Date()
     private var displayCycleStartDate = Date()
     private var lastPixelShiftDate = Date.distantPast
@@ -71,7 +73,8 @@ final class DashboardModel: ObservableObject {
         stockService: StockService? = nil,
         weatherService: WeatherService? = nil,
         networkProbeService: NetworkProbing = NetworkProbeService(),
-        codexUsageServiceFactory: (() -> CodexUsageService)? = nil
+        codexUsageServiceFactory: (() -> CodexUsageService)? = nil,
+        now: @escaping @MainActor () -> Date = { Date() }
     ) {
         self.config = config
         self.configStore = configStore
@@ -82,6 +85,12 @@ final class DashboardModel: ObservableObject {
         self.networkProbeService = networkProbeService
         makeCodexUsageService = codexUsageServiceFactory
             ?? { CodexUsageService(cacheURL: configStore.codexUsageCacheURL) }
+        self.now = now
+        let initialTime = now()
+        currentDate = initialTime
+        lastActivityDate = initialTime
+        displayCycleStartDate = initialTime
+        lastAutoPageRotationDate = initialTime
         quotes = self.stockService.loadCached(symbols: config.market.symbols)
         weatherSnapshot = self.weatherService.loadCached(config: config.weather) ?? .empty
         if !config.market.enabled {
@@ -123,20 +132,30 @@ final class DashboardModel: ObservableObject {
         stop()
         isStarted = true
         resetBurnInProtectionDates()
-        guard isPresentationActive else { return }
+        guard isPresentationActive else {
+            presentationPausedAt = now()
+            return
+        }
+        presentationPausedAt = nil
         resumeActiveScheduling(forceInitialFeeds: true)
     }
 
     func stop() {
         isStarted = false
+        presentationPausedAt = nil
         pauseActiveScheduling()
     }
 
     func setPresentationActive(_ active: Bool) {
         guard isPresentationActive != active else { return }
         isPresentationActive = active
+        let currentTime = now()
+        if !active {
+            presentationPausedAt = currentTime
+        }
         guard isStarted else { return }
         if active {
+            reconcileBurnInProtectionAfterResume(at: currentTime)
             resumeActiveScheduling(forceInitialFeeds: false)
         } else {
             pauseActiveScheduling()
@@ -256,16 +275,18 @@ final class DashboardModel: ObservableObject {
     }
 
     func handleSystemWake() {
-        let now = Date()
-        updateClockDateIfNeeded(now: now, force: page == .clock)
-        updateBurnInProtection(now: now)
-        updateAutoPageRotation(now: now)
+        let currentTime = now()
+        updateClockDateIfNeeded(now: currentTime, force: page == .clock)
+        if isPresentationActive {
+            updateBurnInProtection(now: currentTime)
+            updateAutoPageRotation(now: currentTime)
+        }
         cancelSystemMetricsRefresh()
         metricsRequestGeneration &+= 1
         let generation = metricsRequestGeneration
         let requestConfig = config
         let shouldSample = isPresentationActive
-        let sampledAt = now
+        let sampledAt = currentTime
         metricsTask = Task { [weak self] in
             guard let self else { return }
             defer {
@@ -390,11 +411,11 @@ final class DashboardModel: ObservableObject {
     }
 
     private func tick(forceSystemMetrics: Bool = false) {
-        let now = Date()
-        updateClockDateIfNeeded(now: now)
-        updateBurnInProtection(now: now)
-        updateAutoPageRotation(now: now)
-        refreshSystemMetrics(force: forceSystemMetrics, at: now)
+        let currentTime = now()
+        updateClockDateIfNeeded(now: currentTime)
+        updateBurnInProtection(now: currentTime)
+        updateAutoPageRotation(now: currentTime)
+        refreshSystemMetrics(force: forceSystemMetrics, at: currentTime)
     }
 
     private func updateClockDateIfNeeded(now: Date, force: Bool = false) {
@@ -585,6 +606,7 @@ final class DashboardModel: ObservableObject {
     private func cancelStockRefresh() {
         stockRequestGeneration &+= 1
         stockTask?.cancel()
+        stockService.cancelRequests()
         stockTask = nil
         isFetchingStocks = false
     }
@@ -781,16 +803,44 @@ final class DashboardModel: ObservableObject {
     }
 
     private func resetBurnInProtectionDates() {
-        let now = Date()
-        lastActivityDate = now
-        displayCycleStartDate = now
+        let currentTime = now()
+        lastActivityDate = currentTime
+        displayCycleStartDate = currentTime
         lastPixelShiftDate = .distantPast
-        lastAutoPageRotationDate = now
+        lastAutoPageRotationDate = currentTime
         restStartedAt = nil
         pixelShiftStep = 0
         setResting(false)
         setDimOpacity(0)
         setContentOffset(.zero)
+    }
+
+    private func reconcileBurnInProtectionAfterResume(at currentTime: Date) {
+        guard let pausedAt = presentationPausedAt else { return }
+        presentationPausedAt = nil
+        let hiddenDuration = max(0, currentTime.timeIntervalSince(pausedAt))
+        guard hiddenDuration > 0 else { return }
+
+        let protection = config.protection
+        if isResting {
+            if let restStartedAt, currentTime.timeIntervalSince(restStartedAt) >= protection.rest.durationSeconds {
+                finishRest(at: currentTime)
+            }
+            return
+        }
+
+        if hiddenDuration >= protection.rest.durationSeconds {
+            displayCycleStartDate = currentTime
+            lastActivityDate = currentTime
+            lastAutoPageRotationDate = currentTime
+            restStartedAt = nil
+            setResting(false)
+            setDimOpacity(0)
+        } else {
+            displayCycleStartDate = displayCycleStartDate.addingTimeInterval(hiddenDuration)
+            lastActivityDate = lastActivityDate.addingTimeInterval(hiddenDuration)
+            lastAutoPageRotationDate = lastAutoPageRotationDate.addingTimeInterval(hiddenDuration)
+        }
     }
 
     private func updateBurnInProtection(now: Date) {

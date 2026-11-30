@@ -24,6 +24,7 @@ enum SecureFileStore {
         _ data: Data,
         to url: URL,
         secureParent: Bool = true,
+        replaceExisting: Bool = true,
         fileManager: FileManager = .default
     ) throws {
         let parentURL = url.deletingLastPathComponent()
@@ -33,15 +34,8 @@ enum SecureFileStore {
             try fileManager.createDirectory(at: parentURL, withIntermediateDirectories: true)
         }
 
-        let tempURL = parentURL.appendingPathComponent(".\(url.lastPathComponent).tmp-\(UUID().uuidString)")
-        let fd = Darwin.open(
-            tempURL.path,
-            O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW,
-            mode_t(filePermissions)
-        )
-        guard fd >= 0 else {
-            throw posixError(errno, path: tempURL.path)
-        }
+        let tempURL = parentURL.appendingPathComponent(".glancepane-tmp-\(UUID().uuidString)")
+        try createAndWriteExclusiveFile(data, at: tempURL)
 
         var tempMoved = false
         defer {
@@ -50,56 +44,92 @@ enum SecureFileStore {
             }
         }
 
-        do {
-            if Darwin.fchmod(fd, mode_t(filePermissions)) != 0 {
-                let code = errno
-                _ = Darwin.close(fd)
-                throw posixError(code, path: tempURL.path)
-            }
-
-            if !data.isEmpty {
-                try data.withUnsafeBytes { rawBuffer in
-                    guard let baseAddress = rawBuffer.baseAddress else { return }
-                    var written = 0
-                    while written < rawBuffer.count {
-                        let result = Darwin.write(
-                            fd,
-                            baseAddress.advanced(by: written),
-                            rawBuffer.count - written
-                        )
-                        if result > 0 {
-                            written += result
-                        } else if result == -1 && errno == EINTR {
-                            continue
-                        } else {
-                            let code = errno
-                            _ = Darwin.close(fd)
-                            throw posixError(code, path: tempURL.path)
-                        }
-                    }
-                }
-            }
-
-            if Darwin.close(fd) != 0 {
-                throw posixError(errno, path: tempURL.path)
-            }
-
+        if replaceExisting {
             if Darwin.rename(tempURL.path, url.path) != 0 {
                 throw posixError(errno, path: url.path)
             }
             tempMoved = true
-        } catch {
-            throw error
+            return
         }
+
+        if Darwin.link(tempURL.path, url.path) == 0 {
+            return
+        }
+
+        let linkError = errno
+        if linkError == ENOTSUP || linkError == EOPNOTSUPP || linkError == EPERM {
+            try createAndWriteExclusiveFile(data, at: url)
+            return
+        }
+        throw posixError(linkError, path: url.path)
     }
 
     static func copy(
         from source: URL,
         to destination: URL,
+        replaceExisting: Bool = false,
         fileManager: FileManager = .default
     ) throws {
         let data = try Data(contentsOf: source)
-        try write(data, to: destination, secureParent: true, fileManager: fileManager)
+        try write(
+            data,
+            to: destination,
+            secureParent: true,
+            replaceExisting: replaceExisting,
+            fileManager: fileManager
+        )
+    }
+
+    private static func createAndWriteExclusiveFile(_ data: Data, at url: URL) throws {
+        let fd = Darwin.open(
+            url.path,
+            O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW,
+            mode_t(filePermissions)
+        )
+        guard fd >= 0 else {
+            throw posixError(errno, path: url.path)
+        }
+
+        var completed = false
+        defer {
+            if !completed {
+                _ = Darwin.unlink(url.path)
+            }
+        }
+
+        if Darwin.fchmod(fd, mode_t(filePermissions)) != 0 {
+            let code = errno
+            _ = Darwin.close(fd)
+            throw posixError(code, path: url.path)
+        }
+
+        if !data.isEmpty {
+            try data.withUnsafeBytes { rawBuffer in
+                guard let baseAddress = rawBuffer.baseAddress else { return }
+                var written = 0
+                while written < rawBuffer.count {
+                    let result = Darwin.write(
+                        fd,
+                        baseAddress.advanced(by: written),
+                        rawBuffer.count - written
+                    )
+                    if result > 0 {
+                        written += result
+                    } else if result == -1 && errno == EINTR {
+                        continue
+                    } else {
+                        let code = errno
+                        _ = Darwin.close(fd)
+                        throw posixError(code, path: url.path)
+                    }
+                }
+            }
+        }
+
+        if Darwin.close(fd) != 0 {
+            throw posixError(errno, path: url.path)
+        }
+        completed = true
     }
 
     static func secureFile(
