@@ -48,7 +48,7 @@ struct CodexAccountUsage: Codable, Equatable {
 
     func recentDailyUsage(days: Int, now: Date = Date(), calendar: Calendar = .current) -> [CodexDailyUsage] {
         let count = max(1, days)
-        let values = Dictionary(uniqueKeysWithValues: dailyUsage.map { ($0.date, $0.tokens) })
+        let values = Dictionary(dailyUsage.map { ($0.date, $0.tokens) }, uniquingKeysWith: +)
         let startOfToday = calendar.startOfDay(for: now)
 
         return (0..<count).reversed().compactMap { offset in

@@ -51,8 +51,26 @@ private func makeRelaunchController() -> WatchdogRelaunchController {
 func runWatchdog() {
     let relaunchController = makeRelaunchController()
     relaunchController.ensureAppIsRunning()
-    Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { _ in
+
+    let observer = NSWorkspace.shared.notificationCenter.addObserver(
+        forName: NSWorkspace.didTerminateApplicationNotification,
+        object: nil,
+        queue: .main
+    ) { notification in
+        guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+              app.bundleIdentifier == appBundleIdentifier else {
+            return
+        }
         relaunchController.ensureAppIsRunning()
     }
-    RunLoop.main.run()
+
+    let fallbackTimer = Timer(timeInterval: 60, repeats: true) { _ in
+        relaunchController.ensureAppIsRunning()
+    }
+    fallbackTimer.tolerance = 5
+    RunLoop.main.add(fallbackTimer, forMode: .common)
+
+    withExtendedLifetime((observer, fallbackTimer)) {
+        RunLoop.main.run()
+    }
 }

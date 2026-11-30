@@ -8,7 +8,7 @@ struct WeatherPageView: View {
     let scale: CGFloat
 
     private var hasWeatherData: Bool {
-        snapshot.current != nil || !snapshot.hourly.isEmpty || !snapshot.minutely.isEmpty || !snapshot.daily.isEmpty || snapshot.airQuality != nil
+        snapshot.hasWeatherData
     }
 
     var body: some View {

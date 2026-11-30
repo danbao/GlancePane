@@ -18,7 +18,7 @@ final class StockService {
             config.timeoutIntervalForResource = 12
             config.requestCachePolicy = .reloadIgnoringLocalCacheData
             config.httpAdditionalHeaders = [
-                "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) GlancePane/0.1"
+                "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) GlancePane/\(Bundle.main.glancePaneShortVersion)"
             ]
             self.client = URLSessionHTTPClient(configuration: config)
         }
@@ -26,14 +26,16 @@ final class StockService {
 
     func loadCached(symbols: [String]) -> [StockQuote] {
         guard let snapshot = readCache() else { return [] }
-        let wanted = Set(symbols)
-        return snapshot.quotes
-            .filter { wanted.contains($0.symbol) }
-            .map { quote in
-                var cached = quote
-                cached.isCached = true
-                return cached
-            }
+        let normalized = normalizedSymbols(symbols)
+        let bySymbol = Dictionary(
+            snapshot.quotes.map { ($0.symbol.uppercased(), $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        return normalized.compactMap { symbol in
+            guard var cached = bySymbol[symbol] else { return nil }
+            cached.isCached = true
+            return cached
+        }
     }
 
     func fetch(symbols: [String]) async -> Result<[StockQuote], StockFetchError> {
@@ -65,7 +67,10 @@ final class StockService {
             }
         }
 
-        let cachedBySymbol = Dictionary(uniqueKeysWithValues: cached.map { ($0.symbol, $0) })
+        let cachedBySymbol = Dictionary(
+            cached.map { ($0.symbol, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
         let quotes = normalized.compactMap { liveBySymbol[$0] ?? cachedBySymbol[$0] }
         let liveCount = quotes.filter { !$0.isCached }.count
 
@@ -89,10 +94,11 @@ final class StockService {
     }
 
     private func fetchYahooBatchQuotes(symbols: [String]) async throws -> [StockQuote] {
-        let joined = symbols
-            .map { $0.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? $0 }
-            .joined(separator: ",")
-        guard let url = URL(string: "https://query1.finance.yahoo.com/v7/finance/quote?symbols=\(joined)") else {
+        var components = URLComponents(string: "https://query1.finance.yahoo.com/v7/finance/quote")
+        components?.queryItems = [
+            URLQueryItem(name: "symbols", value: symbols.joined(separator: ","))
+        ]
+        guard let url = components?.url else {
             throw URLError(.badURL)
         }
 

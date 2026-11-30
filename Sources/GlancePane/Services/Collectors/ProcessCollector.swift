@@ -2,6 +2,12 @@ import Darwin
 import Foundation
 
 final class ProcessCollector {
+    private static let timebase: mach_timebase_info_data_t = {
+        var info = mach_timebase_info_data_t(numer: 1, denom: 1)
+        mach_timebase_info(&info)
+        return info.denom == 0 ? mach_timebase_info_data_t(numer: 1, denom: 1) : info
+    }()
+
     private var previousCPUTimeByPID: [Int32: UInt64] = [:]
     private var previousSampleDate: Date?
 
@@ -14,6 +20,7 @@ final class ProcessCollector {
     func sample(limit: Int, at now: Date = Date()) -> [ProcessStats] {
         let pids = allProcessIDs()
         let elapsed = previousSampleDate.map { max(0, now.timeIntervalSince($0)) } ?? 0
+        let timebase = Self.timebase
         var currentCPUTimeByPID: [Int32: UInt64] = [:]
         currentCPUTimeByPID.reserveCapacity(pids.count)
         var candidates: [Candidate] = []
@@ -29,7 +36,9 @@ final class ProcessCollector {
                     cpuPercent: Self.cpuPercent(
                         current: totalCPUTime,
                         previous: previousCPUTimeByPID[pid],
-                        elapsedSeconds: elapsed
+                        elapsedSeconds: elapsed,
+                        timebaseNumer: timebase.numer,
+                        timebaseDenom: timebase.denom
                     ),
                     memoryBytes: task.pti_resident_size
                 )
@@ -79,9 +88,15 @@ final class ProcessCollector {
             }
     }
 
-    static func cpuPercent(current: UInt64, previous: UInt64?, elapsedSeconds: TimeInterval) -> Double {
-        guard let previous, elapsedSeconds > 0, current >= previous else { return 0 }
-        let usedNanoseconds = Double(current - previous)
+    static func cpuPercent(
+        current: UInt64,
+        previous: UInt64?,
+        elapsedSeconds: TimeInterval,
+        timebaseNumer: UInt32 = 1,
+        timebaseDenom: UInt32 = 1
+    ) -> Double {
+        guard let previous, elapsedSeconds > 0, current >= previous, timebaseDenom > 0 else { return 0 }
+        let usedNanoseconds = Double(current - previous) * Double(timebaseNumer) / Double(timebaseDenom)
         return max(0, usedNanoseconds / (elapsedSeconds * 1_000_000_000) * 100)
     }
 

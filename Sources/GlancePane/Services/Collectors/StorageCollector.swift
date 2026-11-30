@@ -37,7 +37,7 @@ final class StorageCollector {
             return (0, 0)
         }
 
-        let elapsed = current.capturedAt.timeIntervalSince(previousIO.capturedAt)
+        let elapsed = current.capturedAtUptime - previousIO.capturedAtUptime
         guard elapsed > 0 else {
             return (0, 0)
         }
@@ -54,7 +54,7 @@ final class StorageCollector {
         var writeBytes: UInt64 = 0
 
         guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOBlockStorageDriver"), &iterator) == KERN_SUCCESS else {
-            return StorageIOSample(readBytes: 0, writeBytes: 0, capturedAt: Date())
+            return StorageIOSample(readBytes: 0, writeBytes: 0, capturedAtUptime: ProcessInfo.processInfo.systemUptime)
         }
 
         defer { IOObjectRelease(iterator) }
@@ -78,7 +78,7 @@ final class StorageCollector {
             writeBytes += number(statistics["Bytes (Write)"])
         }
 
-        return StorageIOSample(readBytes: readBytes, writeBytes: writeBytes, capturedAt: Date())
+        return StorageIOSample(readBytes: readBytes, writeBytes: writeBytes, capturedAtUptime: ProcessInfo.processInfo.systemUptime)
     }
 
     private func number(_ value: Any?) -> UInt64 {
@@ -98,5 +98,5 @@ final class StorageCollector {
 private struct StorageIOSample {
     let readBytes: UInt64
     let writeBytes: UInt64
-    let capturedAt: Date
+    let capturedAtUptime: TimeInterval
 }

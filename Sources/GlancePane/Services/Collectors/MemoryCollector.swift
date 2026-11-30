@@ -2,13 +2,21 @@ import Darwin
 import Foundation
 
 final class MemoryCollector {
+    private let hostPort: mach_port_t = mach_host_self()
+
+    deinit {
+        if hostPort != 0 {
+            mach_port_deallocate(mach_task_self_, hostPort)
+        }
+    }
+
     func sample() -> MemoryStats {
         var stats = vm_statistics64()
         var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64_data_t>.size / MemoryLayout<integer_t>.size)
 
         let result = withUnsafeMutablePointer(to: &stats) { pointer in
             pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { rebound in
-                host_statistics64(mach_host_self(), HOST_VM_INFO64, rebound, &count)
+                host_statistics64(hostPort, HOST_VM_INFO64, rebound, &count)
             }
         }
 

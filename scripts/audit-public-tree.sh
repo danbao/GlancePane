@@ -18,7 +18,7 @@ fi
 if rg -n --hidden \
   --glob '!.git/**' \
   --glob '!.build/**' \
-  'BEGIN (OPENSSH|RSA|EC|DSA|PRIVATE) PRIVATE KEY|gh[pousr]_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}' .; then
+  'BEGIN ((OPENSSH|RSA|EC|DSA|ENCRYPTED) )?PRIVATE KEY|gh[pousr]_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}' .; then
   echo "Credential-like content found in public tree" >&2
   exit 1
 fi

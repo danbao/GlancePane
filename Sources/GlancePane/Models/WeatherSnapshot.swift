@@ -37,6 +37,10 @@ struct WeatherSnapshot: Codable, Equatable {
         errorMessage: nil
     )
 
+    var hasWeatherData: Bool {
+        current != nil || !hourly.isEmpty || !minutely.isEmpty || !daily.isEmpty || airQuality != nil
+    }
+
     private enum CodingKeys: String, CodingKey {
         case provider
         case locationName
