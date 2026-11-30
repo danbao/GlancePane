@@ -26,6 +26,6 @@ extension Bundle {
            !version.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return version
         }
-        return "0.4.4"
+        return "0.4.5"
     }
 }
