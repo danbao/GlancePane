@@ -335,7 +335,7 @@ final class LoginItemService: LoginItemManaging {
 
 @MainActor
 final class LoginItemLaunchCoordinator {
-    static let defaultTerminationTimeoutNanoseconds: UInt64 = 5_000_000_000
+    nonisolated static let defaultTerminationTimeoutNanoseconds: UInt64 = 5_000_000_000
 
     private let service: LoginItemManaging
     private let terminationTimeoutNanoseconds: UInt64
