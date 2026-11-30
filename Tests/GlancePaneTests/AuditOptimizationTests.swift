@@ -47,6 +47,18 @@ func auditOptimizationTestCases() -> [TestCase] {
         },
         TestCase("network probe respects immediate Task cancellation") {
             try await testNetworkProbeTaskCancellation()
+        },
+        TestCase("login item coordinator defers termination until upgrade refresh completes") {
+            try await testLoginItemCoordinatorDefersTerminationUntilUpgradeCompletes()
+        },
+        TestCase("login item coordinator bounds termination wait on hung upgrade refresh") {
+            try await testLoginItemCoordinatorTimesOutBoundedOnHungTermination()
+        },
+        TestCase("watchdog monitor recovers immediately on process exit with suppression and cooldown") {
+            try testWatchdogMonitorRecoversImmediatelyOnProcessExitAndRespectsSuppressionAndCooldown()
+        },
+        TestCase("watchdog monitor detects real child process exit via kqueue DispatchSource") {
+            try await testWatchdogMonitorRealProcessExitNotification()
         }
     ]
 }
@@ -468,6 +480,261 @@ private final class AuditHTTPClient: HTTPClient {
     func data(for request: URLRequest) async throws -> (Data, URLResponse) {
         try await handler(request)
     }
+}
+
+@MainActor
+private final class AuditMockAppService: AppServiceControlling {
+    var appServiceStatus: AppServiceStatus
+    var registerCalls = 0
+    var unregisterCalls = 0
+    private let suspendUnregisterAndWait: Bool
+    private var unregisterContinuation: CheckedContinuation<Void, Error>?
+
+    var hasPendingUnregister: Bool { unregisterContinuation != nil }
+
+    init(status: AppServiceStatus, suspendUnregisterAndWait: Bool = false) {
+        appServiceStatus = status
+        self.suspendUnregisterAndWait = suspendUnregisterAndWait
+    }
+
+    func registerService() throws {
+        registerCalls += 1
+        appServiceStatus = .enabled
+    }
+
+    func unregisterService() throws {
+        unregisterCalls += 1
+        appServiceStatus = .notRegistered
+    }
+
+    func unregisterServiceAndWait() async throws {
+        if suspendUnregisterAndWait {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                unregisterContinuation = continuation
+            }
+        }
+        appServiceStatus = .notRegistered
+    }
+
+    func completePendingUnregister(throwing error: Error? = nil) {
+        guard let continuation = unregisterContinuation else { return }
+        unregisterContinuation = nil
+        if let error {
+            continuation.resume(throwing: error)
+        } else {
+            continuation.resume(returning: ())
+        }
+    }
+}
+
+@MainActor
+private func testLoginItemCoordinatorDefersTerminationUntilUpgradeCompletes() async throws {
+    let directory = try makeAuditTempDirectory("coordinator-defer-quit")
+    let versionURL = directory.appendingPathComponent("watchdog-registration-version")
+    let pendingURL = directory.appendingPathComponent("watchdog-registration-refresh-pending")
+    try SecureFileStore.write(Data("0.4.2+10".utf8), to: versionURL)
+
+    let watchdog = AuditMockAppService(status: .enabled, suspendUnregisterAndWait: true)
+    let service = LoginItemService(
+        watchdogService: watchdog,
+        legacyMainAppService: AuditMockAppService(status: .notRegistered),
+        registrationVersionURL: versionURL,
+        refreshPendingURL: pendingURL,
+        currentBuildIdentifier: "0.4.4+12",
+        registrationRetryDelaysNanoseconds: [0],
+        retrySleep: { _ in }
+    )
+    let coordinator = LoginItemLaunchCoordinator(
+        service: service,
+        terminationTimeoutNanoseconds: 60_000_000_000
+    )
+
+    var recordedError: Error?
+    var observedStatuses: [LoginItemStatus] = []
+    coordinator.startPreparation(
+        onError: { recordedError = $0 },
+        onStatusUpdate: { observedStatuses.append($0) }
+    )
+
+    try await auditEventually { watchdog.hasPendingUnregister }
+
+    var replies: [Bool] = []
+    let immediate = coordinator.shouldTerminateImmediately { replies.append($0) }
+    try auditExpect(!immediate, "termination should defer while watchdog upgrade refresh is in flight")
+    try auditExpect(replies.isEmpty, "termination reply should wait for upgrade refresh to complete")
+
+    watchdog.completePendingUnregister()
+    try await auditEventually { !coordinator.isPreparing && replies.count == 1 }
+
+    try auditExpect(recordedError == nil, "upgrade refresh should succeed without error")
+    try auditExpectEqual(replies, [true])
+    try auditExpectEqual(watchdog.registerCalls, 1)
+    try auditExpectEqual(service.status, .enabled)
+    try auditExpectEqual(observedStatuses, [.enabled])
+    try auditExpectEqual(try String(contentsOf: versionURL, encoding: .utf8), "0.4.4+12")
+    try auditExpect(
+        !FileManager.default.fileExists(atPath: pendingURL.path),
+        "completed upgrade refresh should clear pending marker before exit"
+    )
+
+    let immediateAfterFinish = coordinator.shouldTerminateImmediately { replies.append($0) }
+    try auditExpect(immediateAfterFinish, "termination should proceed immediately once preparation has finished")
+    try auditExpectEqual(replies, [true])
+}
+
+@MainActor
+private func testLoginItemCoordinatorTimesOutBoundedOnHungTermination() async throws {
+    let directory = try makeAuditTempDirectory("coordinator-timeout-quit")
+    let versionURL = directory.appendingPathComponent("watchdog-registration-version")
+    let pendingURL = directory.appendingPathComponent("watchdog-registration-refresh-pending")
+    try SecureFileStore.write(Data("0.4.2+10".utf8), to: versionURL)
+
+    let watchdog = AuditMockAppService(status: .enabled, suspendUnregisterAndWait: true)
+    let service = LoginItemService(
+        watchdogService: watchdog,
+        legacyMainAppService: AuditMockAppService(status: .notRegistered),
+        registrationVersionURL: versionURL,
+        refreshPendingURL: pendingURL,
+        currentBuildIdentifier: "0.4.4+12"
+    )
+
+    var timeoutContinuation: CheckedContinuation<Void, Error>?
+    let coordinator = LoginItemLaunchCoordinator(
+        service: service,
+        terminationTimeoutNanoseconds: 5_000_000_000,
+        sleep: { _ in
+            try await withCheckedThrowingContinuation { continuation in
+                timeoutContinuation = continuation
+            }
+        }
+    )
+
+    coordinator.startPreparation(onError: { _ in }, onStatusUpdate: { _ in })
+    try await auditEventually { watchdog.hasPendingUnregister }
+
+    var replies: [Bool] = []
+    let firstImmediate = coordinator.shouldTerminateImmediately { replies.append($0) }
+    let secondImmediate = coordinator.shouldTerminateImmediately { replies.append($0) }
+    try auditExpect(!firstImmediate, "first quit request should defer")
+    try auditExpect(!secondImmediate, "duplicate quit request should also defer")
+    try await auditEventually { timeoutContinuation != nil }
+
+    timeoutContinuation?.resume(returning: ())
+    timeoutContinuation = nil
+    try await auditEventually { replies.count == 1 }
+
+    try auditExpectEqual(replies, [true])
+    try auditExpectEqual(
+        try String(contentsOf: pendingURL, encoding: .utf8),
+        "0.4.4+12"
+    )
+
+    watchdog.completePendingUnregister()
+    try await auditEventually { !coordinator.isPreparing }
+    try auditExpectEqual(replies, [true])
+}
+
+private func testWatchdogMonitorRecoversImmediatelyOnProcessExitAndRespectsSuppressionAndCooldown() throws {
+    let directory = try makeAuditTempDirectory("watchdog-monitor-exit")
+    let policy = RelaunchPolicy(configDirectoryURL: directory, sessionIdentifier: 99)
+    let appURL = directory.appendingPathComponent("GlancePane.app", isDirectory: true)
+
+    var runningPIDs: [pid_t] = [101]
+    var uptime: TimeInterval = 100
+    var openCalls = 0
+    var nextLaunchedPID: pid_t = 102
+    var exitHandlers: [pid_t: () -> Void] = [:]
+
+    final class ObserverToken {}
+
+    let monitor = WatchdogMonitor(
+        relaunchPolicy: policy,
+        runningProcessIDs: { runningPIDs },
+        applicationURL: { appURL },
+        openApplication: { _, completion in
+            openCalls += 1
+            let launched = nextLaunchedPID
+            nextLaunchedPID += 1
+            runningPIDs = [launched]
+            completion(launched)
+        },
+        observeProcessExit: { pid, onExit in
+            exitHandlers[pid] = onExit
+            return ObserverToken()
+        },
+        minimumRelaunchInterval: 5,
+        now: { uptime }
+    )
+
+    try auditExpectEqual(WatchdogMonitor.pollInterval, 5)
+
+    monitor.check()
+    try auditExpectEqual(monitor.watchedProcessID, 101)
+    try auditExpectEqual(openCalls, 0)
+
+    // Simulate kqueue NOTE_EXIT arriving before LaunchServices removes the exited PID.
+    exitHandlers[101]?()
+    try auditExpectEqual(openCalls, 1)
+    try auditExpectEqual(monitor.watchedProcessID, 102)
+
+    // Crash within the 5-second cooldown should wait for the next check instead of tight-looping.
+    uptime = 101
+    runningPIDs = []
+    exitHandlers[102]?()
+    try auditExpectEqual(openCalls, 1)
+
+    // Once cooldown elapses, the 5-second periodic check recovers cleanly.
+    uptime = 105
+    monitor.check()
+    try auditExpectEqual(openCalls, 2)
+    try auditExpectEqual(monitor.watchedProcessID, 103)
+
+    // Explicit quit writes suppress-relaunch before exit; NOTE_EXIT must not relaunch.
+    try policy.suppress()
+    uptime = 120
+    runningPIDs = []
+    exitHandlers[103]?()
+    try auditExpectEqual(openCalls, 2)
+    monitor.stop()
+}
+
+@MainActor
+private func testWatchdogMonitorRealProcessExitNotification() async throws {
+    let directory = try makeAuditTempDirectory("watchdog-real-kqueue")
+    let policy = RelaunchPolicy(configDirectoryURL: directory, sessionIdentifier: 100)
+    let appURL = directory.appendingPathComponent("GlancePane.app", isDirectory: true)
+
+    let child = Process()
+    child.executableURL = URL(fileURLWithPath: "/bin/sh")
+    child.arguments = ["-c", "sleep 0.25"]
+    child.standardOutput = FileHandle.nullDevice
+    child.standardError = FileHandle.nullDevice
+    try child.run()
+    defer {
+        if child.isRunning {
+            child.terminate()
+        }
+        child.waitUntilExit()
+    }
+    let pid = child.processIdentifier
+
+    var relaunched = false
+    let monitor = WatchdogMonitor(
+        relaunchPolicy: policy,
+        runningProcessIDs: { child.isRunning ? [pid] : [] },
+        applicationURL: { appURL },
+        openApplication: { _, completion in
+            relaunched = true
+            completion(nil)
+        }
+    )
+    defer { monitor.stop() }
+
+    monitor.check()
+    try auditExpectEqual(monitor.watchedProcessID, pid)
+
+    try await auditEventually(timeoutSeconds: 3.0) { relaunched }
+    try auditExpect(relaunched, "kqueue DispatchSourceProcess should trigger immediate relaunch on child exit")
 }
 
 private func auditHTTPResponse(for request: URLRequest, json: String, statusCode: Int = 200) throws -> (Data, URLResponse) {
