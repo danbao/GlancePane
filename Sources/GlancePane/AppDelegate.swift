@@ -1,11 +1,10 @@
 import AppKit
-import Combine
 import OSLog
 import SwiftUI
 import UniformTypeIdentifiers
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate {
     private static let logger = Logger(subsystem: "dev.danbao.glancepane", category: "window-lifecycle")
 
     private let configStore = ConfigStore()
@@ -14,27 +13,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let screenLockMonitor = ScreenLockMonitor()
     private var dashboardModel: DashboardModel?
     private var window: GlancePaneWindow?
-    private var statusItem: NSStatusItem?
+    private var statusBarController: StatusBarController?
+    private var gestureController: PageGestureController?
     private var settingsWindowController: SettingsWindowController?
-    private weak var launchAtLoginMenuItem: NSMenuItem?
-    private weak var openLoginSettingsMenuItem: NSMenuItem?
     private var startupDisplayRetryTasks: [Task<Void, Never>] = []
-    private var localMouseMonitor: Any?
-    private var globalMouseMonitor: Any?
-    private var clickShield: MouseClickShield?
-    private var clickShieldUsesWindowFallback = false
-    private var pageObservation: AnyCancellable?
-    private var dragStartLocation: CGPoint?
-    private var leftClickStartLocation: CGPoint?
-    private var rightClickStartLocation: CGPoint?
-    private var dragDidSwitchPage = false
-    private var pointerWasInsideStatusWindow = false
-    private var lastPointerActivityDate = Date.distantPast
     private var windowLifecycle = DashboardWindowLifecycleState()
-
-    private let pageDragThreshold: CGFloat = 120
-    private let pageClickMovementThreshold: CGFloat = 8
-    private let pointerActivityThrottle: TimeInterval = 5
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         FontRegistry.registerBundledFonts()
@@ -53,31 +36,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             displayManager: displayManager
         )
         dashboardModel = model
-        pageObservation = model.$page.dropFirst().sink { [weak self] _ in
-            Task { @MainActor in
-                self?.updateStatusMenu()
-            }
-        }
 
-        createStatusItem()
+        installStatusBar()
         createWindow(with: model)
+        installGestureController()
         registerWorkspaceObservers()
         registerScreenLockMonitor()
-        installPageDragMonitors()
-        installClickShield()
         requestWindowReposition(reason: "initial launch")
+        model.setPresentationActive(windowLifecycle.isWindowPresented)
         model.start()
         scheduleStartupDisplayRetries()
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        suppressWatchdogRelaunch()
+        return .terminateNow
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
+        settingsWindowController?.viewModel.commitAllDrafts()
         dashboardModel?.stop()
-        pageObservation = nil
         screenLockMonitor.stop()
-        clickShield?.stop()
-        startupDisplayRetryTasks.forEach { $0.cancel() }
-        startupDisplayRetryTasks.removeAll()
-        removePageDragMonitors()
+        gestureController?.stop()
+        cancelStartupDisplayRetries()
         NotificationCenter.default.removeObserver(self)
         NSWorkspace.shared.notificationCenter.removeObserver(self)
     }
@@ -111,6 +92,77 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         self.window = window
     }
 
+    private func installStatusBar() {
+        let controller = StatusBarController(
+            stateProvider: { [weak self] in
+                guard let self else {
+                    return StatusBarController.MenuState(
+                        displayTitle: "Display unknown",
+                        pageDisplayTitle: "Unknown",
+                        configPath: "",
+                        clickNavigationEnabled: true,
+                        autoPageRotation: true,
+                        pageOrder: DashboardPage.defaultOrder,
+                        enabledPages: Set(DashboardPage.defaultOrder),
+                        canMoveCurrentPageEarlier: false,
+                        canMoveCurrentPageLater: false,
+                        loginStatus: .unavailable
+                    )
+                }
+                let model = self.dashboardModel
+                return StatusBarController.MenuState(
+                    displayTitle: model?.displaySummary ?? "Display unknown",
+                    pageDisplayTitle: model?.pageDisplayTitle ?? "Unknown",
+                    configPath: self.configStore.configURL.path,
+                    clickNavigationEnabled: model?.config.interaction.clickNavigationEnabled ?? true,
+                    autoPageRotation: model?.config.pages.rotation.enabled ?? true,
+                    pageOrder: model?.config.pages.order ?? DashboardPage.defaultOrder,
+                    enabledPages: model?.config.pages.enabled ?? Set(DashboardPage.defaultOrder),
+                    canMoveCurrentPageEarlier: model?.canMoveCurrentPageEarlier ?? false,
+                    canMoveCurrentPageLater: model?.canMoveCurrentPageLater ?? false,
+                    loginStatus: self.loginItemService.status
+                )
+            },
+            actions: StatusBarController.Actions(
+                onPreviousPage: { [weak self] in self?.dashboardModel?.showPreviousPage() },
+                onNextPage: { [weak self] in self?.dashboardModel?.showNextPage() },
+                onToggleAutoPageRotation: { [weak self] in self?.toggleAutoPageRotation() },
+                onTogglePageVisibility: { [weak self] page in self?.togglePageVisibility(page) },
+                onMoveCurrentPageEarlier: { [weak self] in self?.moveCurrentPageEarlier() },
+                onMoveCurrentPageLater: { [weak self] in self?.moveCurrentPageLater() },
+                onResetPageOrder: { [weak self] in self?.resetPageOrder() },
+                onToggleClickNavigation: { [weak self] in self?.toggleClickNavigation() },
+                onRepositionWindow: { [weak self] in self?.repositionWindow() },
+                onShowSettings: { [weak self] in self?.showSettings() },
+                onToggleLaunchAtLogin: { [weak self] in self?.toggleLaunchAtLogin() },
+                onOpenLoginItemsSettings: { [weak self] in self?.loginItemService.openSystemSettings() },
+                onReloadConfig: { [weak self] in self?.reloadConfig() },
+                onOpenConfigFolder: { [weak self] in self?.openConfigFolder() },
+                onQuit: { [weak self] in self?.quit() },
+                onMenuOpened: { [weak self] status in
+                    self?.settingsWindowController?.viewModel.updateLoginStatus(status)
+                }
+            )
+        )
+        controller.install()
+        statusBarController = controller
+    }
+
+    private func installGestureController() {
+        let controller = PageGestureController(
+            windowProvider: { [weak self] in self?.window },
+            acceptsPointerInput: { [weak self] in self?.windowLifecycle.acceptsPointerInput ?? false },
+            clickNavigationEnabled: { [weak self] in self?.dashboardModel?.config.interaction.clickNavigationEnabled ?? true },
+            wakeOnPointerEnabled: { [weak self] in self?.dashboardModel?.config.protection.wakeOnPointer ?? true },
+            isResting: { [weak self] in self?.dashboardModel?.isResting ?? false },
+            onRecordActivity: { [weak self] date in self?.dashboardModel?.recordActivity(at: date) },
+            onPreviousPage: { [weak self] in self?.dashboardModel?.showPreviousPage() },
+            onNextPage: { [weak self] in self?.dashboardModel?.showNextPage() }
+        )
+        controller.install()
+        gestureController = controller
+    }
+
     private func positionAndShowWindow() {
         guard let window, let model = dashboardModel else { return }
         switch displayManager.selectDisplay(config: model.config.display) {
@@ -123,12 +175,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             window.setFrame(screen.frame, display: true)
             window.contentView?.frame = NSRect(origin: .zero, size: window.contentLayoutRect.size)
             window.contentView?.needsLayout = true
-            updateClickShieldFrame()
-            resumeClickShield()
+            gestureController?.resume()
             window.orderFront(nil)
             cancelStartupDisplayRetries()
+            model.setPresentationActive(true)
             Self.logger.notice(
-                "Dashboard shown on \(descriptor.name, privacy: .public) \(descriptor.logicalWidth)x\(descriptor.logicalHeight, privacy: .public) via \(reason.rawValue, privacy: .public)"
+                "Dashboard shown on \(descriptor.name, privacy: .public) \(descriptor.logicalWidth, privacy: .public)x\(descriptor.logicalHeight, privacy: .public) via \(reason.rawValue, privacy: .public)"
             )
 
         case .waiting(let reason):
@@ -136,8 +188,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             Self.logger.notice("Dashboard waiting for display: \(reason.statusText, privacy: .public)")
             applyWindowLifecycle(event: .targetUnavailable, reason: reason.statusText)
         }
-
-        updateStatusMenu()
     }
 
     @objc private func systemDidWake() {
@@ -220,9 +270,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 suspendDashboardPresentation(reason: reason, cancelStartupRetries: true)
             case .hidePreservingStartupRetries:
                 suspendDashboardPresentation(reason: reason, cancelStartupRetries: false)
-            case .reposition:
-                positionAndShowWindow()
-            case .repositionAndShow:
+            case .reposition, .repositionAndShow:
                 positionAndShowWindow()
             }
         }
@@ -232,20 +280,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if cancelStartupRetries {
             cancelStartupDisplayRetries()
         }
-        resetPageGestureState()
-        clickShield?.stop()
-        clickShieldUsesWindowFallback = false
-        window?.ignoresMouseEvents = true
+        dashboardModel?.setPresentationActive(false)
+        gestureController?.suspend()
         window?.orderOut(nil)
         Self.logger.notice("Dashboard window hidden: \(reason, privacy: .public)")
-    }
-
-    private func resetPageGestureState() {
-        dragStartLocation = nil
-        leftClickStartLocation = nil
-        rightClickStartLocation = nil
-        dragDidSwitchPage = false
-        pointerWasInsideStatusWindow = false
     }
 
     @objc private func sessionDidResignActive() {
@@ -286,196 +324,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func createStatusItem() {
-        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        configureStatusButton(item.button)
-        statusItem = item
-        updateStatusMenu()
-    }
-
-    private func configureStatusButton(_ button: NSStatusBarButton?) {
-        guard let button else { return }
-
-        if let image = NSImage(systemSymbolName: "rectangle.grid.2x2.fill", accessibilityDescription: "GlancePane")
-            ?? NSImage(systemSymbolName: "display", accessibilityDescription: "GlancePane") {
-            image.isTemplate = true
-            button.image = image
-            button.imagePosition = .imageOnly
-            button.toolTip = "GlancePane"
-            return
-        }
-
-        button.title = "GD"
-        button.toolTip = "GlancePane"
-    }
-
-    private func updateStatusMenu() {
-        let menu = NSMenu()
-        menu.delegate = self
-        let displayTitle = dashboardModel?.displaySummary ?? "Display unknown"
-        let clickNavigationEnabled = dashboardModel?.config.interaction.clickNavigationEnabled ?? true
-        let autoPageRotation = dashboardModel?.config.pages.rotation.enabled ?? true
-
-        menu.addItem(menuItem(title: displayTitle, symbolName: "display", isEnabled: false))
-        menu.addItem(menuItem(title: "Page: \(dashboardModel?.pageDisplayTitle ?? "Unknown")", symbolName: "rectangle.on.rectangle", isEnabled: false))
-        menu.addItem(menuItem(title: "Config: \(configStore.configURL.path)", symbolName: "doc.text", isEnabled: false))
-
-        menu.addItem(NSMenuItem.separator())
-        addSectionTitle("Dashboard", to: menu)
-        menu.addItem(menuItem(title: "Previous Page", symbolName: "chevron.left", action: #selector(previousPage), keyEquivalent: "["))
-        menu.addItem(menuItem(title: "Next Page", symbolName: "chevron.right", action: #selector(nextPage), keyEquivalent: "]"))
-        menu.addItem(menuItem(
-            title: "Auto Page Rotation",
-            symbolName: "play.rectangle",
-            action: #selector(toggleAutoPageRotation),
-            state: autoPageRotation ? .on : .off
-        ))
-
-        let pagesItem = menuItem(title: "Pages", symbolName: "rectangle.grid.2x2", action: nil)
-        pagesItem.submenu = createPagesMenu()
-        menu.addItem(pagesItem)
-
-        menu.addItem(NSMenuItem.separator())
-        addSectionTitle("Display & Interaction", to: menu)
-        menu.addItem(menuItem(
-            title: "Click Navigation",
-            symbolName: "cursorarrow.click",
-            action: #selector(toggleClickNavigation),
-            state: clickNavigationEnabled ? .on : .off
-        ))
-        menu.addItem(menuItem(title: "Reposition Window", symbolName: "display", action: #selector(repositionWindow)))
-
-        menu.addItem(NSMenuItem.separator())
-        addSectionTitle("Configuration", to: menu)
-        menu.addItem(menuItem(title: "Settings…", symbolName: "gearshape", action: #selector(showSettings), keyEquivalent: ","))
-
-        let loginStatus = loginItemService.status
-        let loginItem = menuItem(
-            title: "Launch at Login",
-            symbolName: "arrow.clockwise.circle",
-            action: #selector(toggleLaunchAtLogin),
-            state: loginStatus == .requiresApproval ? .mixed : loginStatus.isEnabled ? .on : .off,
-            isEnabled: loginStatus != .unavailable
-        )
-        menu.addItem(loginItem)
-        launchAtLoginMenuItem = loginItem
-
-        let approvalItem = menuItem(
-            title: "Open Login Items Settings",
-            symbolName: "gear",
-            action: #selector(openLoginItemsSettings)
-        )
-        approvalItem.isHidden = loginStatus != .requiresApproval
-        menu.addItem(approvalItem)
-        openLoginSettingsMenuItem = approvalItem
-
-        menu.addItem(menuItem(title: "Reload Config", symbolName: "arrow.clockwise", action: #selector(reloadConfig), keyEquivalent: "r"))
-        menu.addItem(menuItem(title: "Open Config Folder", symbolName: "folder", action: #selector(openConfigFolder)))
-
-        menu.addItem(NSMenuItem.separator())
-        menu.addItem(menuItem(title: "Quit GlancePane", symbolName: "power", action: #selector(quit), keyEquivalent: "q"))
-
-        statusItem?.menu = menu
-    }
-
-    func menuWillOpen(_ menu: NSMenu) {
-        let status = loginItemService.status
-        launchAtLoginMenuItem?.state = status == .requiresApproval ? .mixed : status.isEnabled ? .on : .off
-        launchAtLoginMenuItem?.isEnabled = status != .unavailable
-        openLoginSettingsMenuItem?.isHidden = status != .requiresApproval
-        settingsWindowController?.viewModel.updateLoginStatus(status)
-    }
-
-    private func createPagesMenu() -> NSMenu {
-        let menu = NSMenu()
-        guard let model = dashboardModel else {
-            return menu
-        }
-
-        for page in model.config.pages.order {
-            let item = menuItem(
-                title: page.title,
-                symbolName: page.symbolName,
-                action: #selector(togglePageVisibility(_:)),
-                state: model.config.pages.enabled.contains(page) ? .on : .off
-            )
-            item.representedObject = page.rawValue
-            menu.addItem(item)
-        }
-
-        menu.addItem(NSMenuItem.separator())
-
-        menu.addItem(menuItem(
-            title: "Move Current Page Earlier",
-            symbolName: "arrow.up",
-            action: #selector(moveCurrentPageEarlier),
-            isEnabled: model.canMoveCurrentPageEarlier
-        ))
-        menu.addItem(menuItem(
-            title: "Move Current Page Later",
-            symbolName: "arrow.down",
-            action: #selector(moveCurrentPageLater),
-            isEnabled: model.canMoveCurrentPageLater
-        ))
-        menu.addItem(menuItem(title: "Reset Page Order", symbolName: "arrow.counterclockwise", action: #selector(resetPageOrder)))
-
-        return menu
-    }
-
-    private func addSectionTitle(_ title: String, to menu: NSMenu) {
-        let item = menuItem(title: title.uppercased(), symbolName: nil, isEnabled: false)
-        menu.addItem(item)
-    }
-
-    private func menuItem(
-        title: String,
-        symbolName: String?,
-        action: Selector? = nil,
-        keyEquivalent: String = "",
-        state: NSControl.StateValue = .off,
-        isEnabled: Bool = true
-    ) -> NSMenuItem {
-        let item = NSMenuItem(title: title, action: action, keyEquivalent: keyEquivalent)
-        item.target = action == nil ? nil : self
-        item.state = state
-        item.isEnabled = isEnabled
-        item.image = templateImage(named: symbolName)
-        return item
-    }
-
-    private func templateImage(named symbolName: String?) -> NSImage? {
-        guard let symbolName,
-              let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil) else {
-            return nil
-        }
-
-        image.isTemplate = true
-        return image
-    }
-
-    @objc private func toggleClickNavigation() {
+    private func toggleClickNavigation() {
         guard let model = dashboardModel else { return }
         model.recordActivity()
         var config = model.config
         config.interaction.clickNavigationEnabled.toggle()
         applySettingsConfig(config)
+        refreshSettingsWindow()
     }
 
-    @objc private func toggleAutoPageRotation() {
+    private func toggleAutoPageRotation() {
         guard let model = dashboardModel else { return }
         model.recordActivity()
         var config = model.config
         config.pages.rotation.enabled.toggle()
         applySettingsConfig(config)
+        refreshSettingsWindow()
     }
 
-    @objc private func reloadConfig() {
+    private func reloadConfig() {
         let config = configStore.load()
         applyModelConfig(config)
         refreshSettingsWindow()
     }
 
-    @objc private func showSettings() {
+    private func showSettings() {
         guard let model = dashboardModel else { return }
 
         if settingsWindowController == nil {
@@ -488,7 +361,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     guard let self else { return }
                     try self.loginItemService.setEnabled(enabled)
                     self.settingsWindowController?.viewModel.updateLoginStatus(self.loginItemService.status)
-                    self.updateStatusMenu()
                 },
                 onOpenLoginSettings: { [weak self] in self?.loginItemService.openSystemSettings() },
                 onOpenConfigFolder: { [weak self] in self?.openConfigFolder() },
@@ -508,7 +380,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSApp.activate(ignoringOtherApps: true)
     }
 
-    @objc private func toggleLaunchAtLogin() {
+    private func toggleLaunchAtLogin() {
         if loginItemService.status == .requiresApproval {
             loginItemService.openSystemSettings()
             return
@@ -519,16 +391,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } catch {
             presentError(title: "Could Not Update Login Item", message: error.localizedDescription)
         }
-        let status = loginItemService.status
-        settingsWindowController?.viewModel.updateLoginStatus(status)
-        updateStatusMenu()
+        settingsWindowController?.viewModel.updateLoginStatus(loginItemService.status)
     }
 
-    @objc private func openLoginItemsSettings() {
-        loginItemService.openSystemSettings()
-    }
-
-    @objc private func openConfigFolder() {
+    private func openConfigFolder() {
         NSWorkspace.shared.open(configStore.configDirectoryURL)
     }
 
@@ -545,15 +411,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func applyModelConfig(_ config: AppConfig) {
+        let previousWakeOnPointer = dashboardModel?.config.protection.wakeOnPointer
         guard let effects = dashboardModel?.apply(config: config) else { return }
-        if effects.updateInteraction {
-            applyWindowInteraction()
-            updateClickShieldFrame()
+        if effects.updateInteraction || previousWakeOnPointer != dashboardModel?.config.protection.wakeOnPointer {
+            gestureController?.updateInteraction()
         }
         if effects.repositionWindow {
             requestWindowReposition(reason: "display settings changed")
         }
-        updateStatusMenu()
     }
 
     private func refreshSettingsWindow() {
@@ -631,271 +496,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         startupDisplayRetryTasks.removeAll()
     }
 
-    @objc private func repositionWindow() {
+    private func repositionWindow() {
         dashboardModel?.recordActivity()
         requestWindowReposition(reason: "manual reposition")
     }
 
-    @objc private func previousPage() {
-        dashboardModel?.showPreviousPage()
-        updateStatusMenu()
-    }
-
-    @objc private func nextPage() {
-        dashboardModel?.showNextPage()
-        updateStatusMenu()
-    }
-
-    @objc private func togglePageVisibility(_ sender: NSMenuItem) {
-        guard let rawValue = sender.representedObject as? String,
-              let page = DashboardPage(rawValue: rawValue),
-              let model = dashboardModel
-        else { return }
-
+    private func togglePageVisibility(_ page: DashboardPage) {
+        guard let model = dashboardModel else { return }
         model.setPage(page, enabled: !model.config.pages.enabled.contains(page))
-        updateStatusMenu()
+        refreshSettingsWindow()
     }
 
-    @objc private func moveCurrentPageEarlier() {
+    private func moveCurrentPageEarlier() {
         dashboardModel?.moveCurrentPageEarlier()
-        updateStatusMenu()
+        refreshSettingsWindow()
     }
 
-    @objc private func moveCurrentPageLater() {
+    private func moveCurrentPageLater() {
         dashboardModel?.moveCurrentPageLater()
-        updateStatusMenu()
+        refreshSettingsWindow()
     }
 
-    @objc private func resetPageOrder() {
+    private func resetPageOrder() {
         dashboardModel?.resetPageOrder()
-        updateStatusMenu()
+        refreshSettingsWindow()
     }
 
     @objc private func screenParametersDidChange() {
         requestWindowReposition(reason: "screen parameters changed")
+        refreshSettingsWindow()
     }
 
-    @objc private func quit() {
+    private func suppressWatchdogRelaunch() {
         do {
             try RelaunchPolicy(configDirectoryURL: configStore.configDirectoryURL).suppress()
         } catch {
             Self.logger.error("Could not suppress watchdog relaunch: \(error.localizedDescription, privacy: .public)")
         }
+    }
+
+    private func quit() {
+        suppressWatchdogRelaunch()
         NSApp.terminate(nil)
-    }
-
-    private func installPageDragMonitors() {
-        removePageDragMonitors()
-
-        let mask: NSEvent.EventTypeMask = [
-            .mouseMoved,
-            .leftMouseDown,
-            .leftMouseDragged,
-            .leftMouseUp,
-            .rightMouseDown,
-            .rightMouseUp
-        ]
-
-        localMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] event in
-            let type = event.type
-            let location = NSEvent.mouseLocation
-            Task { @MainActor in
-                self?.handlePageDragEvent(type: type, location: location)
-            }
-            return event
-        }
-
-        globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] event in
-            let type = event.type
-            let location = NSEvent.mouseLocation
-            Task { @MainActor in
-                self?.handlePageDragEvent(type: type, location: location)
-            }
-        }
-    }
-
-    private func installClickShield() {
-        let shield = MouseClickShield { [weak self] type, location in
-            self?.handlePageDragEvent(type: type, location: location)
-        }
-        clickShield = shield
-        updateClickShieldFrame()
-        window?.ignoresMouseEvents = true
-    }
-
-    private func resumeClickShield() {
-        guard let clickShield else { return }
-        updateClickShieldFrame()
-        clickShieldUsesWindowFallback = !clickShield.start()
-        applyWindowInteraction()
-    }
-
-    private func updateClickShieldFrame() {
-        clickShield?.update(
-            windowFrame: window?.frame ?? .zero,
-            screenMappings: screenMappings(),
-            enabled: dashboardModel?.config.interaction.clickNavigationEnabled ?? true
-        )
-    }
-
-    private func applyWindowInteraction() {
-        guard let model = dashboardModel else { return }
-        guard windowLifecycle.acceptsPointerInput else {
-            window?.ignoresMouseEvents = true
-            return
-        }
-        window?.ignoresMouseEvents = !(clickShieldUsesWindowFallback && model.config.interaction.clickNavigationEnabled)
-    }
-
-    private func screenMappings() -> [MouseClickShield.ScreenMapping] {
-        NSScreen.screens.compactMap { screen in
-            guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID else {
-                return nil
-            }
-
-            return MouseClickShield.ScreenMapping(
-                quartzBounds: CGDisplayBounds(number),
-                appKitFrame: screen.frame
-            )
-        }
-    }
-
-    private func removePageDragMonitors() {
-        if let localMouseMonitor {
-            NSEvent.removeMonitor(localMouseMonitor)
-            self.localMouseMonitor = nil
-        }
-
-        if let globalMouseMonitor {
-            NSEvent.removeMonitor(globalMouseMonitor)
-            self.globalMouseMonitor = nil
-        }
-    }
-
-    private func handlePageDragEvent(type: NSEvent.EventType, location: CGPoint) {
-        guard windowLifecycle.acceptsPointerInput else {
-            resetPageGestureState()
-            return
-        }
-        if type != .mouseMoved,
-           dashboardModel?.config.interaction.clickNavigationEnabled != true {
-            dragStartLocation = nil
-            leftClickStartLocation = nil
-            rightClickStartLocation = nil
-            dragDidSwitchPage = false
-            return
-        }
-
-        switch type {
-        case .mouseMoved:
-            handlePointerActivity(location: location)
-
-        case .leftMouseDown:
-            guard isPointInsideStatusWindow(location) else {
-                dragStartLocation = nil
-                leftClickStartLocation = nil
-                dragDidSwitchPage = false
-                return
-            }
-
-            dashboardModel?.recordActivity()
-            dragStartLocation = location
-            leftClickStartLocation = location
-            dragDidSwitchPage = false
-
-        case .leftMouseDragged:
-            guard let start = dragStartLocation,
-                  isPointInsideStatusWindow(start),
-                  !dragDidSwitchPage else { return }
-
-            let deltaX = location.x - start.x
-            let deltaY = location.y - start.y
-            guard abs(deltaX) >= pageDragThreshold, abs(deltaX) > abs(deltaY) * 1.3 else {
-                return
-            }
-
-            if deltaX < 0 {
-                dashboardModel?.showNextPage()
-            } else {
-                dashboardModel?.showPreviousPage()
-            }
-
-            dragDidSwitchPage = true
-            leftClickStartLocation = nil
-            updateStatusMenu()
-
-        case .leftMouseUp:
-            if let start = leftClickStartLocation,
-               !dragDidSwitchPage,
-               isClick(start: start, end: location),
-               isPointInsideStatusWindow(start),
-               isPointInsideStatusWindow(location) {
-                dashboardModel?.showPreviousPage()
-                updateStatusMenu()
-            }
-
-            dragStartLocation = nil
-            leftClickStartLocation = nil
-            dragDidSwitchPage = false
-
-        case .rightMouseDown:
-            guard isPointInsideStatusWindow(location) else {
-                rightClickStartLocation = nil
-                return
-            }
-
-            dashboardModel?.recordActivity()
-            rightClickStartLocation = location
-
-        case .rightMouseUp:
-            if let start = rightClickStartLocation,
-               isClick(start: start, end: location),
-               isPointInsideStatusWindow(start),
-               isPointInsideStatusWindow(location) {
-                dashboardModel?.showNextPage()
-                updateStatusMenu()
-            }
-
-            rightClickStartLocation = nil
-
-        default:
-            break
-        }
-    }
-
-    private func isClick(start: CGPoint, end: CGPoint) -> Bool {
-        let deltaX = end.x - start.x
-        let deltaY = end.y - start.y
-        return hypot(deltaX, deltaY) <= pageClickMovementThreshold
-    }
-
-    private func handlePointerActivity(location: CGPoint) {
-        guard let model = dashboardModel else { return }
-        guard model.config.protection.wakeOnPointer else { return }
-
-        let isInside = isPointInsideStatusWindow(location)
-        guard isInside else {
-            pointerWasInsideStatusWindow = false
-            return
-        }
-
-        let now = Date()
-        let shouldRecord = !pointerWasInsideStatusWindow
-            || model.isResting
-            || now.timeIntervalSince(lastPointerActivityDate) >= pointerActivityThrottle
-
-        pointerWasInsideStatusWindow = true
-
-        guard shouldRecord else { return }
-        lastPointerActivityDate = now
-        model.recordActivity(at: now)
-    }
-
-    private func isPointInsideStatusWindow(_ point: CGPoint) -> Bool {
-        guard let window else {
-            return false
-        }
-
-        return window.frame.contains(point)
     }
 }

@@ -2,8 +2,15 @@ import Darwin
 import Foundation
 
 final class CPUCollector {
+    private let hostPort: mach_port_t = mach_host_self()
     private var previousTicks: [Int32]?
     private lazy var topology = sampleTopology()
+
+    deinit {
+        if hostPort != 0 {
+            mach_port_deallocate(mach_task_self_, hostPort)
+        }
+    }
 
     func sample() -> CPUStats {
         var cpuInfo: processor_info_array_t?
@@ -11,7 +18,7 @@ final class CPUCollector {
         var cpuCount: natural_t = 0
 
         let status = host_processor_info(
-            mach_host_self(),
+            hostPort,
             PROCESSOR_CPU_LOAD_INFO,
             &cpuCount,
             &cpuInfo,

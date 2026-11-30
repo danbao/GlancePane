@@ -76,7 +76,8 @@ private struct MemoryOverviewPanel: View {
                 Spacer(minLength: 0)
 
                 HistorySparkline(
-                    primary: history.samples.map(\.memoryUsage),
+                    samples: history.samples,
+                    primary: \.memoryUsage,
                     primaryColor: pressureColor,
                     fixedMaximum: 1
                 )
@@ -136,7 +137,8 @@ private struct EnvironmentOverviewPanel: View {
                     }
 
                     HistorySparkline(
-                        primary: history.samples.map(\.temperatureCelsius),
+                        samples: history.samples,
+                        primary: \.temperatureCelsius,
                         primaryColor: theme.amber,
                         fixedMaximum: 120
                     )
@@ -249,8 +251,9 @@ private struct NetworkOverviewPanel: View {
                 }
 
                 HistorySparkline(
-                    primary: history.samples.map(\.networkDownBytesPerSecond),
-                    secondary: history.samples.map(\.networkUpBytesPerSecond),
+                    samples: history.samples,
+                    primary: \.networkDownBytesPerSecond,
+                    secondary: \.networkUpBytesPerSecond,
                     primaryColor: theme.blue,
                     secondaryColor: theme.red
                 )
@@ -319,8 +322,9 @@ private struct StorageOverviewPanel: View {
                 }
 
                 HistorySparkline(
-                    primary: history.samples.map(\.storageReadBytesPerSecond),
-                    secondary: history.samples.map(\.storageWriteBytesPerSecond),
+                    samples: history.samples,
+                    primary: \.storageReadBytesPerSecond,
+                    secondary: \.storageWriteBytesPerSecond,
                     primaryColor: theme.green,
                     secondaryColor: theme.amber
                 )

@@ -103,6 +103,15 @@ final class CodexSessionCollector {
         states = states.filter { retained.contains($0.key) }
     }
 
+    private static let sessionMetaCompact = Data("\"type\":\"session_meta\"".utf8)
+    private static let sessionMetaSpaced = Data("\"type\": \"session_meta\"".utf8)
+    private static let turnContextCompact = Data("\"type\":\"turn_context\"".utf8)
+    private static let turnContextSpaced = Data("\"type\": \"turn_context\"".utf8)
+    private static let eventMsgCompact = Data("\"type\":\"event_msg\"".utf8)
+    private static let eventMsgSpaced = Data("\"type\": \"event_msg\"".utf8)
+    private static let tokenCountCompact = Data("\"type\":\"token_count\"".utf8)
+    private static let tokenCountSpaced = Data("\"type\": \"token_count\"".utf8)
+
     private func update(url: URL) {
         guard let attributes = try? fileManager.attributesOfItem(atPath: url.path),
               let number = attributes[.size] as? NSNumber else { return }
@@ -120,7 +129,7 @@ final class CodexSessionCollector {
         do {
             try handle.seek(toOffset: state.offset)
             let data = try handle.readToEnd() ?? Data()
-            state.offset = size
+            state.offset += UInt64(data.count)
             process(data: data, state: &state)
             states[url] = state
         } catch {
@@ -157,17 +166,25 @@ final class CodexSessionCollector {
         defer { try? handle.close() }
 
         do {
-            let head = try handle.read(upToCount: 65_536) ?? Data()
-            parseCompleteLines(in: head, state: &state, retainTrailingPartial: false)
+            if size <= initialTailByteLimit {
+                let data = try handle.readToEnd() ?? Data()
+                state.offset = UInt64(data.count)
+                process(data: data, state: &state)
+            } else {
+                let head = try handle.read(upToCount: 65_536) ?? Data()
+                parseCompleteLines(in: head, state: &state, retainTrailingPartial: false)
 
-            let startOffset = size > initialTailByteLimit ? size - initialTailByteLimit : 0
-            try handle.seek(toOffset: startOffset)
-            var tail = try handle.readToEnd() ?? Data()
-            if startOffset > 0, let newline = tail.firstIndex(of: 0x0A) {
-                tail.removeSubrange(...newline)
+                let startOffset = size - initialTailByteLimit
+                try handle.seek(toOffset: startOffset)
+                let tail = try handle.readToEnd() ?? Data()
+                state.offset = startOffset + UInt64(tail.count)
+                if let newline = tail.firstIndex(of: 0x0A) {
+                    let afterNewline = tail.index(after: newline)
+                    if afterNewline < tail.endIndex {
+                        process(data: Data(tail[afterNewline...]), state: &state)
+                    }
+                }
             }
-            state.offset = size
-            process(data: tail, state: &state)
         } catch {
             state.offset = size
         }
@@ -179,16 +196,23 @@ final class CodexSessionCollector {
 
     private func process(data: Data, state: inout FileState) {
         guard !data.isEmpty else { return }
-        var incoming = data
+        var slice = data[data.startIndex..<data.endIndex]
 
         if state.droppingOversizedLine {
-            guard let newline = incoming.firstIndex(of: 0x0A) else { return }
-            incoming.removeSubrange(...newline)
+            guard let newline = slice.firstIndex(of: 0x0A) else { return }
+            let afterNewline = slice.index(after: newline)
+            slice = slice[afterNewline..<slice.endIndex]
             state.droppingOversizedLine = false
+            guard !slice.isEmpty else { return }
         }
 
-        state.buffer.append(incoming)
-        parseCompleteLines(in: state.buffer, state: &state, retainTrailingPartial: true)
+        if state.buffer.isEmpty {
+            parseCompleteLines(in: slice, state: &state, retainTrailingPartial: true)
+        } else {
+            state.buffer.append(contentsOf: slice)
+            let combined = state.buffer
+            parseCompleteLines(in: combined, state: &state, retainTrailingPartial: true)
+        }
         if state.buffer.count > 1_000_000 {
             state.buffer.removeAll(keepingCapacity: false)
             state.droppingOversizedLine = true
@@ -196,14 +220,23 @@ final class CodexSessionCollector {
     }
 
     private func parseCompleteLines(in data: Data, state: inout FileState, retainTrailingPartial: Bool) {
-        var working = data
-        while let newline = working.firstIndex(of: 0x0A) {
-            var line = Data(working[..<newline])
-            working.removeSubrange(...newline)
-            if line.last == 0x0D { line.removeLast() }
-            parse(line: line, usage: &state.usage)
+        var lineStart = data.startIndex
+        while lineStart < data.endIndex, let newline = data[lineStart..<data.endIndex].firstIndex(of: 0x0A) {
+            var lineEnd = newline
+            if lineEnd > lineStart, data[data.index(before: lineEnd)] == 0x0D {
+                lineEnd = data.index(before: lineEnd)
+            }
+            if lineEnd > lineStart {
+                let line = Data(data[lineStart..<lineEnd])
+                parse(line: line, usage: &state.usage)
+            }
+            lineStart = data.index(after: newline)
         }
-        state.buffer = retainTrailingPartial ? working : Data()
+        if retainTrailingPartial, lineStart < data.endIndex {
+            state.buffer = Data(data[lineStart..<data.endIndex])
+        } else {
+            state.buffer = Data()
+        }
     }
 
     private func parse(line: Data, usage: inout CodexSessionUsage) {
@@ -243,17 +276,17 @@ final class CodexSessionCollector {
     }
 
     private func hasSupportedEnvelope(_ line: Data) -> Bool {
-        let prefix = Data(line.prefix(1_024))
-        if containsType("session_meta", in: prefix) || containsType("turn_context", in: prefix) {
+        let prefix = line.prefix(1_024)
+        if contains(Self.sessionMetaCompact, Self.sessionMetaSpaced, in: prefix)
+            || contains(Self.turnContextCompact, Self.turnContextSpaced, in: prefix) {
             return true
         }
-        return containsType("event_msg", in: prefix) && containsType("token_count", in: prefix)
+        return contains(Self.eventMsgCompact, Self.eventMsgSpaced, in: prefix)
+            && contains(Self.tokenCountCompact, Self.tokenCountSpaced, in: prefix)
     }
 
-    private func containsType(_ type: String, in data: Data) -> Bool {
-        let compact = Data("\"type\":\"\(type)\"".utf8)
-        let spaced = Data("\"type\": \"\(type)\"".utf8)
-        return data.range(of: compact) != nil || data.range(of: spaced) != nil
+    private func contains(_ compact: Data, _ spaced: Data, in data: Data) -> Bool {
+        data.range(of: compact) != nil || data.range(of: spaced) != nil
     }
 
     private func updateTimestamp(_ date: Date?, usage: inout CodexSessionUsage) {

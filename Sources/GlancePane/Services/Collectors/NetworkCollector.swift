@@ -8,6 +8,12 @@ final class NetworkCollector {
     private var previousSample: NetworkByteSample?
     private let pathMonitor: NWPathMonitor
     private let pathQueue = DispatchQueue(label: "dev.danbao.glancepane.network-path")
+    private let dynamicStore: SCDynamicStore? = SCDynamicStoreCreate(
+        nil,
+        "dev.danbao.glancepane.network" as CFString,
+        nil,
+        nil
+    )
     private let pathLock = NSLock()
     private var pathIsSatisfied: Bool?
     private var pathInterfaceName: String?
@@ -44,6 +50,10 @@ final class NetworkCollector {
             wifiRSSI: wifi.rssi,
             transmitRateMbps: wifi.transmitRate
         )
+    }
+
+    static func byteDelta(current: UInt32, previous: UInt32) -> UInt64 {
+        UInt64(current &- previous)
     }
 
     private func updatePath(_ path: NWPath) {
@@ -86,10 +96,14 @@ final class NetworkCollector {
     }
 
     private func dynamicPrimaryInterface() -> String? {
-        guard let global = SCDynamicStoreCopyValue(nil, "State:/Network/Global/IPv4" as CFString) as? [String: Any] else {
-            return nil
+        for key in ["State:/Network/Global/IPv4", "State:/Network/Global/IPv6"] {
+            if let global = SCDynamicStoreCopyValue(dynamicStore, key as CFString) as? [String: Any],
+               let primary = global["PrimaryInterface"] as? String,
+               !primary.isEmpty {
+                return primary
+            }
         }
-        return global["PrimaryInterface"] as? String
+        return nil
     }
 
     private func wifiDetails(for interface: String?) -> (ssid: String?, rssi: Int?, transmitRate: Double?, isWiFi: Bool) {
@@ -121,25 +135,36 @@ final class NetworkCollector {
             return (0, 0)
         }
 
-        let elapsed = current.capturedAt.timeIntervalSince(previousSample.capturedAt)
+        let elapsed = current.capturedAtUptime - previousSample.capturedAtUptime
         guard elapsed > 0 else {
             return (0, 0)
         }
 
-        let downDelta = current.received >= previousSample.received ? current.received - previousSample.received : 0
-        let upDelta = current.sent >= previousSample.sent ? current.sent - previousSample.sent : 0
+        var downDelta: UInt64 = 0
+        var upDelta: UInt64 = 0
+        for (name, counts) in current.countersByInterface {
+            guard let previousCounts = previousSample.countersByInterface[name] else { continue }
+            downDelta &+= Self.byteDelta(current: counts.received, previous: previousCounts.received)
+            upDelta &+= Self.byteDelta(current: counts.sent, previous: previousCounts.sent)
+        }
 
         return (Double(downDelta) / elapsed, Double(upDelta) / elapsed)
     }
 
     private func sampleInterface(_ interface: String?) -> (ipAddress: String?, bytes: NetworkByteSample) {
         var addresses: UnsafeMutablePointer<ifaddrs>?
-        var received: UInt64 = 0
-        var sent: UInt64 = 0
-        let capturedAt = Date()
+        var counters: [String: InterfaceByteCounters] = [:]
+        let capturedAtUptime = ProcessInfo.processInfo.systemUptime
 
         guard getifaddrs(&addresses) == 0, let addresses else {
-            return (nil, NetworkByteSample(interface: interface, received: 0, sent: 0, capturedAt: capturedAt))
+            return (
+                nil,
+                NetworkByteSample(
+                    interface: interface,
+                    countersByInterface: [:],
+                    capturedAtUptime: capturedAtUptime
+                )
+            )
         }
         defer { freeifaddrs(addresses) }
 
@@ -155,7 +180,8 @@ final class NetworkCollector {
                 continue
             }
 
-            if let interface, String(cString: name) != interface {
+            let interfaceName = String(cString: name)
+            if let interface, interfaceName != interface {
                 continue
             }
 
@@ -166,8 +192,10 @@ final class NetworkCollector {
                     continue
                 }
                 let networkData = data.assumingMemoryBound(to: if_data.self).pointee
-                received += UInt64(networkData.ifi_ibytes)
-                sent += UInt64(networkData.ifi_obytes)
+                var existing = counters[interfaceName] ?? InterfaceByteCounters(received: 0, sent: 0)
+                existing.received &+= networkData.ifi_ibytes
+                existing.sent &+= networkData.ifi_obytes
+                counters[interfaceName] = existing
             } else if interface != nil && (family == UInt8(AF_INET) || family == UInt8(AF_INET6)) {
                 if family == UInt8(AF_INET), firstIPv4 != nil {
                     continue
@@ -200,14 +228,22 @@ final class NetworkCollector {
 
         return (
             firstIPv4 ?? firstIPv6,
-            NetworkByteSample(interface: interface, received: received, sent: sent, capturedAt: capturedAt)
+            NetworkByteSample(
+                interface: interface,
+                countersByInterface: counters,
+                capturedAtUptime: capturedAtUptime
+            )
         )
     }
 }
 
+private struct InterfaceByteCounters {
+    var received: UInt32
+    var sent: UInt32
+}
+
 private struct NetworkByteSample {
     let interface: String?
-    let received: UInt64
-    let sent: UInt64
-    let capturedAt: Date
+    let countersByInterface: [String: InterfaceByteCounters]
+    let capturedAtUptime: TimeInterval
 }

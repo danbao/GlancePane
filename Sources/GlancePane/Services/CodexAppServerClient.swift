@@ -95,7 +95,7 @@ actor CodexAppServerClient: CodexAccountFetching {
                     "clientInfo": [
                         "name": "glancepane",
                         "title": "GlancePane",
-                        "version": "0.1.0"
+                        "version": Bundle.main.glancePaneShortVersion
                     ]
                 ],
                 timeoutSeconds: initializationTimeoutSeconds
@@ -158,6 +158,8 @@ actor CodexAppServerClient: CodexAccountFetching {
         failPending(with: CodexAppServerError.notRunning)
     }
 
+    private static let maxReadBufferBytes = 16 * 1_024 * 1_024
+
     private func startReader(handle: FileHandle) {
         readerTask?.cancel()
         let generation = UUID()
@@ -165,6 +167,7 @@ actor CodexAppServerClient: CodexAccountFetching {
         readerTask = Task.detached(priority: .utility) { [weak self] in
             do {
                 var chunk = Data()
+                chunk.reserveCapacity(4_096)
                 for try await byte in handle.bytes {
                     guard !Task.isCancelled else { return }
                     chunk.append(byte)
@@ -188,6 +191,7 @@ actor CodexAppServerClient: CodexAccountFetching {
         params: [String: Any]?,
         timeoutSeconds: TimeInterval? = nil
     ) async throws -> Data {
+        try Task.checkCancellation()
         guard process?.isRunning == true, let inputHandle else {
             throw CodexAppServerError.notRunning
         }
@@ -198,23 +202,33 @@ actor CodexAppServerClient: CodexAccountFetching {
         if let params { object["params"] = params }
         let payload = try framedJSON(object)
 
-        return try await withCheckedThrowingContinuation { continuation in
-            let timeoutTask = Task { [weak self] in
-                let timeout = timeoutSeconds ?? self?.requestTimeoutSeconds ?? 10
-                let nanoseconds = UInt64(max(0.1, timeout) * 1_000_000_000)
-                try? await Task.sleep(nanoseconds: nanoseconds)
-                guard !Task.isCancelled else { return }
-                await self?.timeOut(requestID)
-            }
-            pending[requestID] = PendingRequest(method: method, continuation: continuation, timeoutTask: timeoutTask)
-
-            do {
-                try inputHandle.write(contentsOf: payload)
-            } catch {
-                if let request = pending.removeValue(forKey: requestID) {
-                    request.timeoutTask.cancel()
-                    request.continuation.resume(throwing: error)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                if Task.isCancelled {
+                    continuation.resume(throwing: CancellationError())
+                    return
                 }
+                let timeout = timeoutSeconds ?? self.requestTimeoutSeconds
+                let timeoutTask = Task { [weak self] in
+                    let nanoseconds = UInt64(max(0.1, timeout) * 1_000_000_000)
+                    try? await Task.sleep(nanoseconds: nanoseconds)
+                    guard !Task.isCancelled else { return }
+                    await self?.timeOut(requestID)
+                }
+                pending[requestID] = PendingRequest(method: method, continuation: continuation, timeoutTask: timeoutTask)
+
+                do {
+                    try inputHandle.write(contentsOf: payload)
+                } catch {
+                    if let request = pending.removeValue(forKey: requestID) {
+                        request.timeoutTask.cancel()
+                        request.continuation.resume(throwing: error)
+                    }
+                }
+            }
+        } onCancel: {
+            Task { [weak self] in
+                await self?.cancelRequest(requestID)
             }
         }
     }
@@ -235,12 +249,31 @@ actor CodexAppServerClient: CodexAccountFetching {
     private func consume(_ data: Data, readerGeneration generation: UUID) {
         guard readerGeneration == generation else { return }
         readBuffer.append(data)
-        while let newline = readBuffer.firstIndex(of: 0x0A) {
-            var line = Data(readBuffer[..<newline])
-            readBuffer.removeSubrange(...newline)
-            if line.last == 0x0D { line.removeLast() }
-            guard !line.isEmpty else { continue }
-            consumeLine(line)
+        if readBuffer.count > Self.maxReadBufferBytes {
+            readBuffer.removeAll(keepingCapacity: false)
+            readerDidFail(CodexAppServerError.invalidResponse, generation: generation)
+            return
+        }
+
+        var lineStart = readBuffer.startIndex
+        let end = readBuffer.endIndex
+        while lineStart < end, let newline = readBuffer[lineStart..<end].firstIndex(of: 0x0A) {
+            var lineEnd = newline
+            if lineEnd > lineStart, readBuffer[readBuffer.index(before: lineEnd)] == 0x0D {
+                lineEnd = readBuffer.index(before: lineEnd)
+            }
+            if lineEnd > lineStart {
+                consumeLine(Data(readBuffer[lineStart..<lineEnd]))
+            }
+            lineStart = readBuffer.index(after: newline)
+        }
+
+        if lineStart > readBuffer.startIndex {
+            if lineStart < end {
+                readBuffer = Data(readBuffer[lineStart..<end])
+            } else {
+                readBuffer.removeAll(keepingCapacity: true)
+            }
         }
     }
 
@@ -270,6 +303,12 @@ actor CodexAppServerClient: CodexAccountFetching {
         guard let request = pending.removeValue(forKey: id) else { return }
         request.timeoutTask.cancel()
         request.continuation.resume(throwing: CodexAppServerError.timedOut(request.method))
+    }
+
+    private func cancelRequest(_ id: Int) {
+        guard let request = pending.removeValue(forKey: id) else { return }
+        request.timeoutTask.cancel()
+        request.continuation.resume(throwing: CancellationError())
     }
 
     private func processDidTerminate(status: Int32) {

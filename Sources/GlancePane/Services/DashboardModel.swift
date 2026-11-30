@@ -53,6 +53,9 @@ final class DashboardModel: ObservableObject {
     private var isFetchingStocks = false
     private var isProbingNetwork = false
     private var latestNetworkLatency: Double?
+    private var isStarted = false
+    private var isPresentationActive = true
+    private var lastPublishedClockMinute: Int?
     private var lastActivityDate = Date()
     private var displayCycleStartDate = Date()
     private var lastPixelShiftDate = Date.distantPast
@@ -81,10 +84,14 @@ final class DashboardModel: ObservableObject {
             ?? { CodexUsageService(cacheURL: configStore.codexUsageCacheURL) }
         quotes = self.stockService.loadCached(symbols: config.market.symbols)
         weatherSnapshot = self.weatherService.loadCached(config: config.weather) ?? .empty
-        if !quotes.isEmpty {
+        if !config.market.enabled {
+            stockStatus = .disabled
+        } else if !config.pages.enabled.contains(.market) {
+            stockStatus = .hidden
+        } else if !quotes.isEmpty {
             stockStatus = .cached
         }
-        if weatherSnapshot.current != nil || !weatherSnapshot.hourly.isEmpty || !weatherSnapshot.minutely.isEmpty {
+        if weatherSnapshot.hasWeatherData {
             weatherStatus = weatherSnapshot.isCached ? .cached : .live
         }
         page = visiblePages.first ?? .clock
@@ -114,37 +121,61 @@ final class DashboardModel: ObservableObject {
 
     func start() {
         stop()
+        isStarted = true
         resetBurnInProtectionDates()
-        tick()
-        refreshStocks(force: true)
-        refreshWeather(force: true)
-        refreshNetworkQuality(force: true)
-        startCodexUsageIfNeeded()
-
-        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                self?.tick()
-                self?.refreshStocks(force: false)
-                self?.refreshWeather(force: false)
-                self?.refreshNetworkQuality(force: false)
-            }
-        }
+        guard isPresentationActive else { return }
+        resumeActiveScheduling(forceInitialFeeds: true)
     }
 
     func stop() {
+        isStarted = false
+        pauseActiveScheduling()
+    }
+
+    func setPresentationActive(_ active: Bool) {
+        guard isPresentationActive != active else { return }
+        isPresentationActive = active
+        guard isStarted else { return }
+        if active {
+            resumeActiveScheduling(forceInitialFeeds: false)
+        } else {
+            pauseActiveScheduling()
+        }
+    }
+
+    private func resumeActiveScheduling(forceInitialFeeds: Bool) {
+        installTickTimer()
+        tick(forceSystemMetrics: true)
+        refreshStocks(force: forceInitialFeeds)
+        refreshWeather(force: forceInitialFeeds)
+        refreshNetworkQuality(force: forceInitialFeeds)
+        startCodexUsageIfNeeded()
+    }
+
+    private func pauseActiveScheduling() {
         timer?.invalidate()
         timer = nil
         cancelSystemMetricsRefresh()
         cancelStockRefresh()
         cancelWeatherRefresh()
         cancelNetworkProbe()
-        codexTask?.cancel()
-        codexTask = nil
-        codexRequestGeneration &+= 1
-        if let codexUsageService {
-            Task { await codexUsageService.stop() }
+        stopCodexUsage()
+    }
+
+    private func installTickTimer() {
+        timer?.invalidate()
+        let nextTimer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.isPresentationActive else { return }
+                self.tick()
+                self.refreshStocks(force: false)
+                self.refreshWeather(force: false)
+                self.refreshNetworkQuality(force: false)
+            }
         }
-        codexUsageService = nil
+        nextTimer.tolerance = 0.1
+        RunLoop.main.add(nextTimer, forMode: .common)
+        timer = nextTimer
     }
 
     @discardableResult
@@ -158,14 +189,15 @@ final class DashboardModel: ObservableObject {
         )
         config = next
         ensureCurrentPageIsVisible()
-        guard timer != nil else {
+        guard isStarted else {
             quotes = stockService.loadCached(symbols: config.market.symbols)
             weatherSnapshot = weatherService.loadCached(config: config.weather) ?? .empty
             start()
             return effects
         }
 
-        if previous.market != config.market {
+        if previous.market != config.market
+            || previous.pages.enabled.contains(.market) != config.pages.enabled.contains(.market) {
             cancelStockRefresh()
             lastStockRefresh = nil
             quotes = stockService.loadCached(symbols: config.market.symbols)
@@ -199,7 +231,7 @@ final class DashboardModel: ObservableObject {
         if previous.pages.rotation != config.pages.rotation {
             lastAutoPageRotationDate = Date()
         }
-        if previous.system != config.system {
+        if previous.system != config.system, isPresentationActive {
             tick(forceSystemMetrics: true)
         }
         return effects
@@ -224,17 +256,25 @@ final class DashboardModel: ObservableObject {
     }
 
     func handleSystemWake() {
-        currentDate = Date()
-        updateBurnInProtection(now: currentDate)
-        updateAutoPageRotation(now: currentDate)
+        let now = Date()
+        updateClockDateIfNeeded(now: now, force: page == .clock)
+        updateBurnInProtection(now: now)
+        updateAutoPageRotation(now: now)
         cancelSystemMetricsRefresh()
         metricsRequestGeneration &+= 1
         let generation = metricsRequestGeneration
         let requestConfig = config
-        let sampledAt = Date()
+        let shouldSample = isPresentationActive
+        let sampledAt = now
         metricsTask = Task { [weak self] in
             guard let self else { return }
+            defer {
+                if generation == self.metricsRequestGeneration {
+                    self.metricsTask = nil
+                }
+            }
             await metricsService.handleSystemWake()
+            guard shouldSample else { return }
             let nextSnapshot = await metricsService.sample(config: requestConfig, force: true, at: sampledAt)
             publishSystemSnapshot(
                 nextSnapshot,
@@ -263,9 +303,15 @@ final class DashboardModel: ObservableObject {
         }
 
         if visiblePages.contains(newPage) {
-            page = newPage
-            if newPage == .weather {
-                refreshWeather(force: true)
+            if page != newPage {
+                page = newPage
+            }
+            if newPage == .clock {
+                updateClockDateIfNeeded(now: Date(), force: true)
+            } else if newPage == .weather {
+                refreshWeather(force: false)
+            } else if newPage == .market {
+                refreshStocks(force: false)
             }
         } else {
             ensureCurrentPageIsVisible()
@@ -282,6 +328,9 @@ final class DashboardModel: ObservableObject {
         normalizePageSettings()
         ensureCurrentPageIsVisible()
         configStore.save(config)
+        if targetPage == .market {
+            refreshStocks(force: enabled)
+        }
         if targetPage == .weather {
             refreshWeather(force: enabled)
         }
@@ -341,13 +390,22 @@ final class DashboardModel: ObservableObject {
     }
 
     private func tick(forceSystemMetrics: Bool = false) {
-        currentDate = Date()
-        updateBurnInProtection(now: currentDate)
-        updateAutoPageRotation(now: currentDate)
-        refreshSystemMetrics(force: forceSystemMetrics, at: currentDate)
+        let now = Date()
+        updateClockDateIfNeeded(now: now)
+        updateBurnInProtection(now: now)
+        updateAutoPageRotation(now: now)
+        refreshSystemMetrics(force: forceSystemMetrics, at: now)
+    }
+
+    private func updateClockDateIfNeeded(now: Date, force: Bool = false) {
+        let minute = Int(floor(now.timeIntervalSince1970 / 60))
+        guard force || (page == .clock && minute != lastPublishedClockMinute) else { return }
+        lastPublishedClockMinute = minute
+        currentDate = now
     }
 
     private func refreshSystemMetrics(force: Bool, at sampledAt: Date) {
+        guard isPresentationActive else { return }
         if metricsTask != nil {
             guard force else { return }
             cancelSystemMetricsRefresh()
@@ -358,6 +416,11 @@ final class DashboardModel: ObservableObject {
         let requestConfig = config
         metricsTask = Task { [weak self] in
             guard let self else { return }
+            defer {
+                if generation == self.metricsRequestGeneration {
+                    self.metricsTask = nil
+                }
+            }
             let nextSnapshot = await metricsService.sample(
                 config: requestConfig,
                 force: force,
@@ -389,9 +452,13 @@ final class DashboardModel: ObservableObject {
             thresholds: requestConfig.system.thresholds,
             at: sampledAt
         )
-        snapshot = nextSnapshot
-        history = historyStore.record(snapshot: nextSnapshot, config: requestConfig.system.history, at: sampledAt)
-        metricsTask = nil
+        if snapshot != nextSnapshot {
+            snapshot = nextSnapshot
+        }
+        let nextHistory = historyStore.record(snapshot: nextSnapshot, config: requestConfig.system.history, at: sampledAt)
+        if history != nextHistory {
+            history = nextHistory
+        }
     }
 
     private func cancelSystemMetricsRefresh() {
@@ -408,6 +475,7 @@ final class DashboardModel: ObservableObject {
             latestNetworkLatency = nil
             return
         }
+        guard isPresentationActive else { return }
 
         guard !isProbingNetwork else { return }
         if !force,
@@ -421,6 +489,12 @@ final class DashboardModel: ObservableObject {
         let generation = networkProbeGeneration
         networkProbeTask = Task { [weak self] in
             guard let self else { return }
+            defer {
+                if generation == self.networkProbeGeneration {
+                    self.isProbingNetwork = false
+                    self.networkProbeTask = nil
+                }
+            }
             let latency = await networkProbeService.measureLatency(
                 host: request.host,
                 port: request.port,
@@ -432,18 +506,27 @@ final class DashboardModel: ObservableObject {
 
             latestNetworkLatency = latency
             lastNetworkProbe = Date()
-            isProbingNetwork = false
-            networkProbeTask = nil
-            snapshot.network.latencyMilliseconds = latency
+            if snapshot.network.latencyMilliseconds != latency {
+                snapshot.network.latencyMilliseconds = latency
+            }
         }
     }
 
     private func refreshStocks(force: Bool) {
         guard config.market.enabled else {
+            cancelStockRefresh()
             stockStatus = .disabled
-            quotes = []
+            if !quotes.isEmpty { quotes = [] }
             return
         }
+
+        guard visiblePages.contains(.market) else {
+            cancelStockRefresh()
+            stockStatus = .hidden
+            return
+        }
+
+        guard isPresentationActive else { return }
 
         if isFetchingStocks {
             return
@@ -463,22 +546,31 @@ final class DashboardModel: ObservableObject {
         let requestGeneration = stockRequestGeneration
         stockTask = Task { [weak self] in
             guard let self else { return }
+            defer {
+                if requestGeneration == self.stockRequestGeneration {
+                    self.isFetchingStocks = false
+                    self.stockTask = nil
+                }
+            }
             let result = await stockService.fetch(symbols: symbols)
             guard !Task.isCancelled,
                   requestGeneration == stockRequestGeneration,
                   config.market.enabled,
+                  visiblePages.contains(.market),
                   config.market.symbols == symbols else { return }
 
             lastStockRefresh = Date()
-            isFetchingStocks = false
-            stockTask = nil
 
             switch result {
             case .success(let quotes):
-                self.quotes = quotes
+                if self.quotes != quotes {
+                    self.quotes = quotes
+                }
                 stockStatus = quotes.contains(where: \.isCached) || quotes.count < symbols.count ? .partial : .live
             case .failure(.usingCache(let quotes, _)):
-                self.quotes = quotes
+                if self.quotes != quotes {
+                    self.quotes = quotes
+                }
                 stockStatus = .cached
             case .failure(.network):
                 stockStatus = .offline
@@ -511,6 +603,7 @@ final class DashboardModel: ObservableObject {
             return
         }
 
+        guard isPresentationActive else { return }
         guard weatherTask == nil else { return }
 
         if !force,
@@ -519,9 +612,7 @@ final class DashboardModel: ObservableObject {
             return
         }
 
-        weatherStatus = weatherSnapshot.current == nil && weatherSnapshot.hourly.isEmpty && weatherSnapshot.minutely.isEmpty
-            ? .loading
-            : .refreshing
+        weatherStatus = weatherSnapshot.hasWeatherData ? .refreshing : .loading
 
         let requestConfig = config
         weatherRequestGeneration &+= 1
@@ -572,7 +663,7 @@ final class DashboardModel: ObservableObject {
 
     private func startCodexUsageIfNeeded() {
         guard config.agents.codex.enabled, visiblePages.contains(.agents) else {
-            codexUsage = CodexUsageSnapshot(
+            let disabled = CodexUsageSnapshot(
                 account: nil,
                 rateLimits: nil,
                 sessions: [],
@@ -580,15 +671,24 @@ final class DashboardModel: ObservableObject {
                 message: nil,
                 updatedAt: nil
             )
+            if codexUsage != disabled {
+                codexUsage = disabled
+            }
             return
         }
+
+        guard isPresentationActive else { return }
+        guard codexUsageService == nil else { return }
 
         codexRequestGeneration &+= 1
         let generation = codexRequestGeneration
         let request = config.agents.codex
         let service = makeCodexUsageService()
         codexUsageService = service
-        codexUsage.status = codexUsage.account == nil ? .loading : .cached
+        let nextStatus: CodexUsageStatus = codexUsage.account == nil ? .loading : .cached
+        if codexUsage.status != nextStatus {
+            codexUsage.status = nextStatus
+        }
 
         codexTask = Task { [weak self] in
             await service.run(config: request) { [weak self] snapshot in
@@ -596,12 +696,14 @@ final class DashboardModel: ObservableObject {
                       generation == self.codexRequestGeneration,
                       self.config.agents.codex == request,
                       self.visiblePages.contains(.agents) else { return }
-                self.codexUsage = snapshot
+                if self.codexUsage != snapshot {
+                    self.codexUsage = snapshot
+                }
             }
         }
     }
 
-    private func restartCodexUsage() {
+    private func stopCodexUsage() {
         codexTask?.cancel()
         codexTask = nil
         codexRequestGeneration &+= 1
@@ -609,6 +711,10 @@ final class DashboardModel: ObservableObject {
             Task { await codexUsageService.stop() }
         }
         codexUsageService = nil
+    }
+
+    private func restartCodexUsage() {
+        stopCodexUsage()
         startCodexUsageIfNeeded()
     }
 

@@ -4,14 +4,9 @@ import IOKit.ps
 
 final class PowerCollector {
     func sample() -> PowerStats {
-        let psInfo = IOPSCopyPowerSourcesInfo().takeRetainedValue()
-        let psList = IOPSCopyPowerSourcesList(psInfo).takeRetainedValue() as [CFTypeRef]
         let lowPowerModeEnabled = ProcessInfo.processInfo.isLowPowerModeEnabled
-
-        guard let source = psList.first,
-              let description = IOPSGetPowerSourceDescription(psInfo, source)?.takeUnretainedValue() as? [String: Any]
-        else {
-            return PowerStats(
+        let fallbackStats = {
+            PowerStats(
                 isAvailable: true,
                 source: "AC Power",
                 batteryLevel: nil,
@@ -20,10 +15,23 @@ final class PowerCollector {
                 timeRemainingMinutes: nil,
                 cycleCount: nil,
                 healthPercent: nil,
-                adapterWatts: adapterWatts(),
+                adapterWatts: self.adapterWatts(),
                 hasBattery: false,
                 lowPowerModeEnabled: lowPowerModeEnabled
             )
+        }
+
+        let psInfoRef: Unmanaged<CFTypeRef>? = IOPSCopyPowerSourcesInfo()
+        guard let psInfo = psInfoRef?.takeRetainedValue() else {
+            return fallbackStats()
+        }
+        let psListRef: Unmanaged<CFArray>? = IOPSCopyPowerSourcesList(psInfo)
+        let psList = psListRef.map { $0.takeRetainedValue() as [CFTypeRef] } ?? []
+
+        guard let source = psList.first,
+              let description = IOPSGetPowerSourceDescription(psInfo, source)?.takeUnretainedValue() as? [String: Any]
+        else {
+            return fallbackStats()
         }
 
         let currentCapacity = Double(description[kIOPSCurrentCapacityKey] as? Int ?? 0)

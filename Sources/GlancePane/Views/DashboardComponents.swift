@@ -197,8 +197,12 @@ struct MonitorHeroValue: View {
 }
 
 struct HistorySparkline: View {
-    let primary: [Double?]
-    let secondary: [Double?]
+    private enum SeriesSource {
+        case values([Double?], [Double?])
+        case samples([SystemHistorySample], KeyPath<SystemHistorySample, Double?>, KeyPath<SystemHistorySample, Double?>?)
+    }
+
+    private let source: SeriesSource
     let primaryColor: Color
     let secondaryColor: Color
     let fixedMaximum: Double?
@@ -210,8 +214,21 @@ struct HistorySparkline: View {
         secondaryColor: Color = .clear,
         fixedMaximum: Double? = nil
     ) {
-        self.primary = primary
-        self.secondary = secondary
+        self.source = .values(primary, secondary)
+        self.primaryColor = primaryColor
+        self.secondaryColor = secondaryColor
+        self.fixedMaximum = fixedMaximum
+    }
+
+    init(
+        samples: [SystemHistorySample],
+        primary: KeyPath<SystemHistorySample, Double?>,
+        secondary: KeyPath<SystemHistorySample, Double?>? = nil,
+        primaryColor: Color,
+        secondaryColor: Color = .clear,
+        fixedMaximum: Double? = nil
+    ) {
+        self.source = .samples(samples, primary, secondary)
         self.primaryColor = primaryColor
         self.secondaryColor = secondaryColor
         self.fixedMaximum = fixedMaximum
@@ -219,7 +236,7 @@ struct HistorySparkline: View {
 
     var body: some View {
         Canvas { context, size in
-            let count = max(primary.count, secondary.count)
+            let count = seriesCount
             guard count > 1 else {
                 var baseline = Path()
                 baseline.move(to: CGPoint(x: 0, y: size.height - 1))
@@ -240,39 +257,81 @@ struct HistorySparkline: View {
             if let fixedMaximum {
                 maximum = max(fixedMaximum, 0.000_001)
             } else {
-                let dynamicMaximum = max(Self.maxValue(in: primary, and: secondary), 0.000_001) * 1.12
+                let dynamicMaximum = max(computedMaxValue, 0.000_001) * 1.12
                 maximum = max(dynamicMaximum, 0.000_001)
             }
-            draw(primary, color: primaryColor, maximum: maximum, count: count, context: &context, size: size)
-            draw(secondary, color: secondaryColor, maximum: maximum, count: count, context: &context, size: size)
+
+            switch source {
+            case .values(let primary, let secondary):
+                draw(count: count, color: primaryColor, maximum: maximum, context: &context, size: size) { index in
+                    primary.indices.contains(index) ? primary[index] : nil
+                }
+                if !secondary.isEmpty {
+                    draw(count: count, color: secondaryColor, maximum: maximum, context: &context, size: size) { index in
+                        secondary.indices.contains(index) ? secondary[index] : nil
+                    }
+                }
+            case .samples(let samples, let primaryKeyPath, let secondaryKeyPath):
+                draw(count: count, color: primaryColor, maximum: maximum, context: &context, size: size) { index in
+                    samples[index][keyPath: primaryKeyPath]
+                }
+                if let secondaryKeyPath {
+                    draw(count: count, color: secondaryColor, maximum: maximum, context: &context, size: size) { index in
+                        samples[index][keyPath: secondaryKeyPath]
+                    }
+                }
+            }
         }
         .accessibilityHidden(true)
     }
 
-    private static func maxValue(in primary: [Double?], and secondary: [Double?]) -> Double {
-        var result = 0.0
-        for case let value? in primary where value > result {
-            result = value
+    private var seriesCount: Int {
+        switch source {
+        case .values(let primary, let secondary):
+            return max(primary.count, secondary.count)
+        case .samples(let samples, _, _):
+            return samples.count
         }
-        for case let value? in secondary where value > result {
-            result = value
+    }
+
+    private var computedMaxValue: Double {
+        var result = 0.0
+        switch source {
+        case .values(let primary, let secondary):
+            for case let value? in primary where value.isFinite && value > result {
+                result = value
+            }
+            for case let value? in secondary where value.isFinite && value > result {
+                result = value
+            }
+        case .samples(let samples, let primaryKeyPath, let secondaryKeyPath):
+            for sample in samples {
+                if let value = sample[keyPath: primaryKeyPath], value.isFinite, value > result {
+                    result = value
+                }
+                if let secondaryKeyPath,
+                   let value = sample[keyPath: secondaryKeyPath],
+                   value.isFinite,
+                   value > result {
+                    result = value
+                }
+            }
         }
         return result
     }
 
     private func draw(
-        _ values: [Double?],
+        count: Int,
         color: Color,
         maximum: Double,
-        count: Int,
         context: inout GraphicsContext,
-        size: CGSize
+        size: CGSize,
+        valueAt: (Int) -> Double?
     ) {
-        guard !values.isEmpty else { return }
         var path = Path()
         var hasCurrentSegment = false
         for index in 0..<count {
-            guard values.indices.contains(index), let value = values[index] else {
+            guard let value = valueAt(index), value.isFinite else {
                 hasCurrentSegment = false
                 continue
             }
@@ -376,7 +435,7 @@ func rain(_ value: Double?) -> String {
 
 extension DateFormatter {
     static func cached(format: String, timeZone: TimeZone?) -> DateFormatter {
-        let tzKey = timeZone.map { "\($0.identifier)#\($0.secondsFromGMT())" } ?? "local"
+        let tzKey = timeZone.map { "\($0.identifier)#\($0.secondsFromGMT())" } ?? "autoupdating"
         let key = "GlancePane.DateFormatter.\(format).\(tzKey)" as NSString
         if let existing = Thread.current.threadDictionary[key] as? DateFormatter {
             return existing
@@ -384,9 +443,7 @@ extension DateFormatter {
 
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
-        if let timeZone {
-            formatter.timeZone = timeZone
-        }
+        formatter.timeZone = timeZone ?? .autoupdatingCurrent
         formatter.dateFormat = format
         Thread.current.threadDictionary[key] = formatter
         return formatter
@@ -411,7 +468,7 @@ extension ISO8601DateFormatter {
 
 extension UInt64 {
     func formattedBytes() -> String {
-        ByteCountFormatter.glanceDeckFormatter.string(fromByteCount: Int64(self))
+        ByteCountFormatter.glancePaneFormatter.string(fromByteCount: Int64(clamping: self))
     }
 }
 
@@ -423,12 +480,17 @@ extension Array {
 
 extension Double {
     func formattedBytesPerSecond() -> String {
+        guard isFinite else { return "0 KB/s" }
         let value = max(0, self)
         if value < 1 { return "0 KB/s" }
-        return "\(ByteCountFormatter.glanceDeckFormatter.string(fromByteCount: Int64(value)))/s"
+        let clamped = min(value, Double(Int64.max))
+        return "\(ByteCountFormatter.glancePaneFormatter.string(fromByteCount: Int64(clamped)))/s"
     }
 
     func formattedDataRate(unit: DataRateUnit) -> String {
+        guard isFinite else {
+            return unit == .bytes ? "0 KB/s" : "0 b/s"
+        }
         switch unit {
         case .bytes:
             return formattedBytesPerSecond()
@@ -442,6 +504,7 @@ extension Double {
     }
 
     func formattedTemperature(unit: TemperatureUnit) -> String {
+        guard isFinite else { return "N/A" }
         switch unit {
         case .celsius:
             return "\(Int(rounded()))°C"
@@ -451,7 +514,9 @@ extension Double {
     }
 
     func formattedPrice() -> String {
-        let fractionDigits = self >= 1000 ? 0 : self >= 100 ? 1 : 2
+        guard isFinite else { return "0.00" }
+        let magnitude = abs(self)
+        let fractionDigits = magnitude >= 1000 ? 0 : magnitude >= 100 ? 1 : 2
         return formatted(
             .number
                 .grouping(.automatic)
@@ -460,12 +525,14 @@ extension Double {
     }
 
     func formattedPercent() -> String {
-        String(format: "%.2f%%", self)
+        guard isFinite else { return "0.00%" }
+        return String(format: "%.2f%%", self)
     }
 }
 
 extension TimeInterval {
     func formattedUptime() -> String {
+        guard isFinite else { return "0M" }
         let totalMinutes = max(0, Int(self / 60))
         let days = totalMinutes / 1_440
         let hours = (totalMinutes % 1_440) / 60
@@ -477,7 +544,7 @@ extension TimeInterval {
 }
 
 extension ByteCountFormatter {
-    static let glanceDeckFormatter: ByteCountFormatter = {
+    static let glancePaneFormatter: ByteCountFormatter = {
         let formatter = ByteCountFormatter()
         formatter.allowedUnits = [.useKB, .useMB, .useGB, .useTB]
         formatter.countStyle = .file

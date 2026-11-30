@@ -1,0 +1,522 @@
+import Darwin
+import Foundation
+
+func auditOptimizationTestCases() -> [TestCase] {
+    [
+        TestCase("process cpu percent converts Apple Silicon Mach timebase") {
+            try testProcessCPUPercentAppleSiliconTimebase()
+        },
+        TestCase("network collector byte delta handles 32-bit counter rollover") {
+            try testNetworkByteDeltaRollover()
+        },
+        TestCase("weather wind direction handles negative and non-finite angles") {
+            try testWeatherWindDirectionBounds()
+        },
+        TestCase("weather dominant pollutant scales concentrations against reference thresholds") {
+            try testWeatherDominantPollutantNormalization()
+        },
+        TestCase("qweather rejects insecure HTTP apiHost and parses PKCS8 v2 keys") {
+            try await testQWeatherHTTPSAndPKCS8V2Parsing()
+        },
+        TestCase("qweather air quality tolerates duplicate pollutant codes") {
+            try await testQWeatherDuplicatePollutantCodes()
+        },
+        TestCase("stock cache handles duplicate symbols and preserves configured order") {
+            try testStockCacheDuplicateAndOrdering()
+        },
+        TestCase("codex daily usage aggregates duplicate date buckets without crashing") {
+            try testCodexDailyUsageDuplicateBuckets()
+        },
+        TestCase("numeric formatters handle negative prices and non-finite inputs safely") {
+            try testNumericFormatterSafety()
+        },
+        TestCase("secure file store writes atomically with 0600 permissions") {
+            try testSecureFileStoreAtomicPermissions()
+        },
+        TestCase("showing weather page respects refresh interval instead of forcing refetch") {
+            try await testShowWeatherPageRespectsRefreshInterval()
+        },
+        TestCase("hiding market page stops stock polling and updates status") {
+            try await testHidingMarketPageStopsPolling()
+        },
+        TestCase("dashboard presentation inactive pauses sampling until resumed") {
+            try await testDashboardPresentationPauseAndResume()
+        },
+        TestCase("settings draft text fields allow spaces and commas until committed") {
+            try await testSettingsDraftEditingAndDisconnectedDisplay()
+        },
+        TestCase("network probe respects immediate Task cancellation") {
+            try await testNetworkProbeTaskCancellation()
+        }
+    ]
+}
+
+private func testProcessCPUPercentAppleSiliconTimebase() throws {
+    // 24 MHz Apple Silicon timebase: 125 / 3 ns per tick -> 24_000_000 ticks = 1.0s CPU time.
+    let singleCoreFull = ProcessCollector.cpuPercent(
+        current: 24_000_000,
+        previous: 0,
+        elapsedSeconds: 1.0,
+        timebaseNumer: 125,
+        timebaseDenom: 3
+    )
+    try auditExpect(abs(singleCoreFull - 100.0) < 0.001, "24M ticks in 1s at 125/3 timebase must equal 100%, got \(singleCoreFull)")
+
+    let halfCore = ProcessCollector.cpuPercent(
+        current: 36_000_000,
+        previous: 12_000_000,
+        elapsedSeconds: 2.0,
+        timebaseNumer: 125,
+        timebaseDenom: 3
+    )
+    try auditExpect(abs(halfCore - 50.0) < 0.001, "24M ticks in 2s at 125/3 timebase must equal 50%, got \(halfCore)")
+
+    let zeroDenom = ProcessCollector.cpuPercent(
+        current: 100,
+        previous: 0,
+        elapsedSeconds: 1.0,
+        timebaseNumer: 125,
+        timebaseDenom: 0
+    )
+    try auditExpectEqual(zeroDenom, 0)
+}
+
+private func testNetworkByteDeltaRollover() throws {
+    try auditExpectEqual(NetworkCollector.byteDelta(current: 1_500, previous: 1_000), 500)
+    try auditExpectEqual(NetworkCollector.byteDelta(current: 250, previous: UInt32.max - 99), 350)
+}
+
+private func testWeatherWindDirectionBounds() throws {
+    try auditExpectEqual(WeatherService.windDirectionText(0), "N")
+    try auditExpectEqual(WeatherService.windDirectionText(180), "S")
+    try auditExpectEqual(WeatherService.windDirectionText(-10), "N")
+    try auditExpectEqual(WeatherService.windDirectionText(-90), "W")
+    try auditExpectEqual(WeatherService.windDirectionText(720), "N")
+    try auditExpectEqual(WeatherService.windDirectionText(.nan), nil)
+    try auditExpectEqual(WeatherService.windDirectionText(.infinity), nil)
+    try auditExpectEqual(WeatherService.weatherCodeIcon(.nan), nil)
+    try auditExpectEqual(WeatherService.wmoConditionText(.infinity), "N/A")
+    try auditExpectEqual(WeatherService.usAqiCategory(.nan), AirQuality.unknownCategory)
+}
+
+private func testWeatherDominantPollutantNormalization() throws {
+    // PM2.5 at 45 ug/m3 (ratio ~1.27) is much worse than Ozone at 50 ug/m3 (ratio ~0.36).
+    let dominant = WeatherService.dominantPollutant(
+        pm25: 45,
+        pm10: 50,
+        ozone: 50,
+        nitrogenDioxide: 20
+    )
+    try auditExpectEqual(dominant, "PM2.5")
+
+    let ozoneDominant = WeatherService.dominantPollutant(
+        pm25: 5,
+        pm10: 10,
+        ozone: 180,
+        nitrogenDioxide: 15
+    )
+    try auditExpectEqual(ozoneDominant, "Ozone")
+}
+
+private func testQWeatherHTTPSAndPKCS8V2Parsing() async throws {
+    try auditExpect(!WeatherService.isSecureQWeatherHost("http://api.example.test"), "HTTP QWeather host must be rejected")
+    try auditExpect(WeatherService.isSecureQWeatherHost("https://api.example.test"), "HTTPS QWeather host must be allowed")
+    try auditExpect(WeatherService.isSecureQWeatherHost("api.example.test"), "bare QWeather host defaults to HTTPS")
+
+    let directory = try makeAuditTempDirectory("qweather-https-check")
+    let store = ConfigStore(configDirectoryURL: directory)
+    var config = AppConfig.default
+    config.weather.provider = .qweather
+    config.weather.location = WeatherLocationConfig(name: "", longitude: 13.4, latitude: 52.5)
+    config.weather.qweather.apiHost = "http://insecure.example.test"
+
+    let service = WeatherService(cacheURL: store.weatherCacheURL, client: AuditHTTPClient { _ in
+        throw URLError(.badURL)
+    })
+    let result = await service.fetch(config: config)
+    guard case .failure(.setupRequired(let message)) = result else {
+        throw TestFailure(message: "insecure HTTP host must fail with setupRequired, got \(result)", file: #fileID, line: #line)
+    }
+    try auditExpect(message.contains("HTTPS"), "error message should mention HTTPS")
+
+    // Construct a synthetic PKCS#8 v2 DER containing OID 1.3.101.112, 32-byte private key,
+    // and trailing public key bytes deliberately containing 0x04 0x20.
+    let expectedSeed = Data((0..<32).map { UInt8($0 + 1) })
+    var pkcs8v2 = Data([0x30, 0x51, 0x02, 0x01, 0x01, 0x30, 0x05, 0x06, 0x03, 0x2B, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20])
+    pkcs8v2.append(expectedSeed)
+    // Trailing public key containing decoy 0x04 0x20 + 32 bytes
+    pkcs8v2.append(contentsOf: [0x81, 0x23, 0x00, 0x04, 0x20])
+    pkcs8v2.append(Data(repeating: 0xAA, count: 32))
+
+    let extracted = WeatherService.ed25519RawPrivateKey(fromPKCS8DER: pkcs8v2)
+    try auditExpectEqual(extracted, expectedSeed)
+}
+
+private func testQWeatherDuplicatePollutantCodes() async throws {
+    setenv("GLANCEPANE_QWEATHER_JWT", "test-token", 1)
+    defer { unsetenv("GLANCEPANE_QWEATHER_JWT") }
+
+    let directory = try makeAuditTempDirectory("qweather-dup-pollutants")
+    let store = ConfigStore(configDirectoryURL: directory)
+    var config = AppConfig.default
+    config.weather.provider = .qweather
+    config.weather.location = WeatherLocationConfig(name: "", longitude: 116.41, latitude: 39.92)
+    config.weather.qweather.apiHost = "https://example.test"
+
+    let client = AuditHTTPClient { request in
+        switch request.url?.path {
+        case "/v7/weather/now":
+            return try auditHTTPResponse(for: request, json: "{\"code\":\"200\",\"now\":{\"temp\":\"22\",\"text\":\"晴\",\"icon\":\"100\"}}")
+        case "/v7/weather/24h":
+            return try auditHTTPResponse(for: request, json: "{\"code\":\"200\",\"hourly\":[]}")
+        case "/v7/weather/7d":
+            return try auditHTTPResponse(for: request, json: "{\"code\":\"200\",\"daily\":[]}")
+        case "/v7/minutely/5m":
+            return try auditHTTPResponse(for: request, json: "{\"code\":\"204\"}")
+        case "/airquality/v1/current/39.92/116.41":
+            return try auditHTTPResponse(
+                for: request,
+                json: """
+                {
+                  "indexes": [{"code":"us-epa","aqi":42,"category":"Good"}],
+                  "pollutants": [
+                    {"code":"pm2p5","name":"PM 2.5","concentration":{"value":12.0}},
+                    {"code":"pm2p5","name":"PM 2.5","concentration":{"value":99.0}}
+                  ]
+                }
+                """
+            )
+        default:
+            throw URLError(.badURL)
+        }
+    }
+
+    let service = WeatherService(cacheURL: store.weatherCacheURL, client: client)
+    let result = await service.fetch(config: config)
+    guard case .success(let snapshot) = result else {
+        throw TestFailure(message: "duplicate pollutant codes must not fail or trap, got \(result)", file: #fileID, line: #line)
+    }
+    try auditExpectEqual(snapshot.airQuality?.pm25, 12.0)
+}
+
+private func testStockCacheDuplicateAndOrdering() throws {
+    let directory = try makeAuditTempDirectory("stock-cache-order")
+    let cacheURL = directory.appendingPathComponent("stock-cache.json")
+    let now = Date(timeIntervalSince1970: 1_000)
+    let snapshot = StockSnapshot(
+        quotes: [
+            StockQuote(symbol: "NVDA", name: "NVIDIA", price: 120, change: 2, changePercent: 1.5, currency: "USD", marketState: "REGULAR", updatedAt: now, isCached: false),
+            StockQuote(symbol: "AAPL", name: "Apple", price: 210, change: 1, changePercent: 0.5, currency: "USD", marketState: "REGULAR", updatedAt: now, isCached: false),
+            StockQuote(symbol: "AAPL", name: "Apple Duplicate", price: 999, change: 0, changePercent: 0, currency: "USD", marketState: "REGULAR", updatedAt: now, isCached: false)
+        ],
+        fetchedAt: now
+    )
+    try SecureFileStore.write(try JSONEncoder().encode(snapshot), to: cacheURL)
+
+    let service = StockService(cacheURL: cacheURL)
+    let loaded = service.loadCached(symbols: ["AAPL", "NVDA"])
+    try auditExpectEqual(loaded.map(\.symbol), ["AAPL", "NVDA"])
+    try auditExpectEqual(loaded.first?.price, 210)
+    try auditExpect(loaded.allSatisfy(\.isCached), "loaded cache items must be marked cached")
+}
+
+private func testCodexDailyUsageDuplicateBuckets() throws {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+    let now = calendar.date(from: DateComponents(year: 2026, month: 7, day: 13, hour: 10))!
+    let account = CodexAccountUsage(
+        lifetimeTokens: 1_000,
+        peakDailyTokens: 500,
+        longestRunningTurnSeconds: 60,
+        currentStreakDays: 2,
+        longestStreakDays: 3,
+        dailyUsage: [
+            CodexDailyUsage(date: "2026-07-13", tokens: 200),
+            CodexDailyUsage(date: "2026-07-13", tokens: 150)
+        ]
+    )
+    let recent = account.recentDailyUsage(days: 3, now: now, calendar: calendar)
+    try auditExpectEqual(recent.last?.tokens, 350)
+}
+
+private func testNumericFormatterSafety() throws {
+    try auditExpectEqual((-1_250.55).formattedPrice(), "-" + (1_250.55).formattedPrice())
+    try auditExpectEqual(Double.nan.formattedPrice(), "0.00")
+    try auditExpectEqual(Double.infinity.formattedBytesPerSecond(), "0 KB/s")
+    try auditExpectEqual(Double.nan.formattedTemperature(unit: .celsius), "N/A")
+    try auditExpect(!UInt64.max.formattedBytes().isEmpty, "UInt64.max formatting must not trap")
+}
+
+private func testSecureFileStoreAtomicPermissions() throws {
+    let directory = try makeAuditTempDirectory("secure-store-atomic")
+    let targetURL = directory.appendingPathComponent("exported-config.json")
+    try SecureFileStore.write(Data("{\"ok\":true}".utf8), to: targetURL, secureParent: false)
+
+    let attrs = try FileManager.default.attributesOfItem(atPath: targetURL.path)
+    let permissions = (attrs[.posixPermissions] as? NSNumber)?.intValue
+    try auditExpectEqual(permissions, 0o600)
+    try auditExpectEqual(try String(contentsOf: targetURL, encoding: .utf8), "{\"ok\":true}")
+
+    let remaining = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+    try auditExpectEqual(remaining, ["exported-config.json"])
+}
+
+@MainActor
+private func testShowWeatherPageRespectsRefreshInterval() async throws {
+    let directory = try makeAuditTempDirectory("weather-page-interval")
+    let store = ConfigStore(configDirectoryURL: directory)
+    let counter = AuditRequestCounter()
+    let client = AuditHTTPClient { request in
+        if request.url?.host == "api.open-meteo.com" {
+            await counter.increment()
+            return try auditHTTPResponse(
+                for: request,
+                json: "{\"timezone\":\"UTC\",\"current\":{\"time\":\"2026-07-25T10:00\",\"temperature_2m\":20,\"weather_code\":0}}"
+            )
+        }
+        return try auditHTTPResponse(for: request, json: "{\"current\":{\"us_aqi\":25}}")
+    }
+
+    var config = AppConfig.default
+    config.pages.enabled = [.clock, .weather]
+    config.market.enabled = false
+    config.agents.codex.enabled = false
+    config.system.enabledGroups = []
+    config.system.processes.enabled = false
+    config.weather.refreshIntervalSeconds = 600
+    config.weather.location = WeatherLocationConfig(name: "", longitude: 13.4, latitude: 52.5)
+
+    let model = DashboardModel(
+        config: config,
+        configStore: store,
+        displayManager: DisplayManager(),
+        weatherService: WeatherService(cacheURL: store.weatherCacheURL, client: client)
+    )
+    defer { model.stop() }
+    model.start()
+
+    try await auditEventually { model.weatherStatus == .live }
+    let initialCount = await counter.value
+    try auditExpectEqual(initialCount, 1)
+
+    model.showPage(.clock)
+    model.showPage(.weather)
+    model.showPage(.clock)
+    model.showPage(.weather)
+    try await Task.sleep(nanoseconds: 60_000_000)
+
+    let afterNavigationCount = await counter.value
+    try auditExpectEqual(afterNavigationCount, 1)
+}
+
+@MainActor
+private func testHidingMarketPageStopsPolling() async throws {
+    let directory = try makeAuditTempDirectory("market-hidden-stops")
+    let store = ConfigStore(configDirectoryURL: directory)
+    let counter = AuditRequestCounter()
+    let client = AuditHTTPClient { request in
+        await counter.increment()
+        return try auditHTTPResponse(
+            for: request,
+            json: "{\"quoteResponse\":{\"result\":[{\"symbol\":\"AAPL\",\"shortName\":\"Apple\",\"regularMarketPrice\":200,\"regularMarketChange\":1,\"regularMarketChangePercent\":0.5,\"currency\":\"USD\",\"marketState\":\"REGULAR\"}]}}"
+        )
+    }
+
+    var config = AppConfig.default
+    config.pages.enabled = [.clock]
+    config.market.enabled = true
+    config.market.symbols = ["AAPL"]
+    config.agents.codex.enabled = false
+    config.system.enabledGroups = []
+    config.system.processes.enabled = false
+
+    let model = DashboardModel(
+        config: config,
+        configStore: store,
+        displayManager: DisplayManager(),
+        stockService: StockService(cacheURL: store.stockCacheURL, client: client)
+    )
+    defer { model.stop() }
+    model.start()
+    try await Task.sleep(nanoseconds: 60_000_000)
+
+    try auditExpectEqual(model.stockStatus, .hidden)
+    let hiddenCount = await counter.value
+    try auditExpectEqual(hiddenCount, 0)
+
+    model.setPage(.market, enabled: true)
+    try await auditEventually { model.stockStatus == .live }
+    let enabledCount = await counter.value
+    try auditExpect(enabledCount >= 1, "enabling market page must fetch quotes")
+}
+
+@MainActor
+private func testDashboardPresentationPauseAndResume() async throws {
+    let directory = try makeAuditTempDirectory("presentation-pause")
+    let store = ConfigStore(configDirectoryURL: directory)
+    let sampler = AuditCountingMetricsSampler()
+
+    var config = AppConfig.default
+    config.pages.enabled = [.clock]
+    config.market.enabled = false
+    config.agents.codex.enabled = false
+    config.system.enabledGroups = [.vitals]
+    config.system.processes.enabled = false
+
+    let model = DashboardModel(
+        config: config,
+        configStore: store,
+        displayManager: DisplayManager(),
+        metricsService: sampler
+    )
+    defer { model.stop() }
+
+    model.setPresentationActive(false)
+    model.start()
+    try await Task.sleep(nanoseconds: 80_000_000)
+    let initialCount = await sampler.sampleCount
+    try auditExpectEqual(initialCount, 0)
+
+    model.setPresentationActive(true)
+    try await auditEventually { await sampler.sampleCount >= 1 }
+    let activeCount = await sampler.sampleCount
+
+    model.setPresentationActive(false)
+    try await Task.sleep(nanoseconds: 80_000_000)
+    let pausedCount = await sampler.sampleCount
+    try auditExpectEqual(pausedCount, activeCount)
+}
+
+@MainActor
+private func testSettingsDraftEditingAndDisconnectedDisplay() async throws {
+    var savedConfigs: [AppConfig] = []
+    var initial = AppConfig.default
+    initial.display = DisplayConfig(targetID: "missing-display-uuid", targetName: "Desk Mini")
+    let model = SettingsViewModel(
+        config: initial,
+        displays: [],
+        loginStatus: .disabled,
+        onConfigChange: { savedConfigs.append($0) },
+        onLoginChange: { _ in },
+        onOpenLoginSettings: {},
+        onOpenConfigFolder: {},
+        onImportConfig: {},
+        onExportConfig: {},
+        onResetConfig: {}
+    )
+
+    try auditExpectEqual(model.disconnectedConfiguredDisplay?.id, "missing-display-uuid")
+    try auditExpectEqual(model.disconnectedConfiguredDisplay?.label, "Unavailable: Desk Mini")
+
+    // Typing spaces and commas into draft properties must not save or normalize mid-edit.
+    model.draftWeatherLocationName = "San "
+    try auditExpectEqual(model.draftWeatherLocationName, "San ")
+    try auditExpectEqual(savedConfigs.count, 0)
+
+    model.draftWeatherLocationName = "San Francisco"
+    model.draftMarketSymbols = "AAPL, "
+    try auditExpectEqual(model.draftMarketSymbols, "AAPL, ")
+    try auditExpectEqual(savedConfigs.count, 0)
+
+    model.draftMarketSymbols = "AAPL, nvda"
+    model.commitAllDrafts()
+    try auditExpectEqual(savedConfigs.count, 1)
+    try auditExpectEqual(model.config.weather.location.name, "San Francisco")
+    try auditExpectEqual(model.config.market.symbols, ["AAPL", "NVDA"])
+    try auditExpectEqual(model.draftMarketSymbols, "AAPL, NVDA")
+}
+
+private func testNetworkProbeTaskCancellation() async throws {
+    let probe = NetworkProbeService()
+    let started = Date()
+    let task = Task {
+        await probe.measureLatency(host: "192.0.2.1", port: 443, timeoutSeconds: 10)
+    }
+    try await Task.sleep(nanoseconds: 50_000_000)
+    task.cancel()
+    let result = await task.value
+    let elapsed = Date().timeIntervalSince(started)
+    try auditExpectEqual(result, nil)
+    try auditExpect(elapsed < 2.0, "cancelled network probe must finish quickly instead of waiting for 10s timeout (took \(elapsed)s)")
+}
+
+private actor AuditRequestCounter {
+    private(set) var value = 0
+    func increment() { value += 1 }
+}
+
+private actor AuditCountingMetricsSampler: SystemMetricsSampling {
+    private(set) var sampleCount = 0
+
+    func sample(config: AppConfig, force: Bool, at now: Date) async -> SystemSnapshot {
+        sampleCount += 1
+        var snapshot = SystemSnapshot.empty
+        snapshot.capturedAt = now
+        return snapshot
+    }
+
+    func handleSystemWake() async {}
+}
+
+private final class AuditHTTPClient: HTTPClient {
+    private let handler: (URLRequest) async throws -> (Data, URLResponse)
+
+    init(handler: @escaping (URLRequest) async throws -> (Data, URLResponse)) {
+        self.handler = handler
+    }
+
+    func data(for request: URLRequest) async throws -> (Data, URLResponse) {
+        try await handler(request)
+    }
+}
+
+private func auditHTTPResponse(for request: URLRequest, json: String, statusCode: Int = 200) throws -> (Data, URLResponse) {
+    guard let url = request.url,
+          let response = HTTPURLResponse(url: url, statusCode: statusCode, httpVersion: nil, headerFields: nil) else {
+        throw URLError(.badURL)
+    }
+    return (Data(json.utf8), response)
+}
+
+private func makeAuditTempDirectory(_ label: String) throws -> URL {
+    let url = FileManager.default.temporaryDirectory
+        .appendingPathComponent("glancepane-audit-\(label)-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+    return url
+}
+
+private func auditEventually(
+    timeoutSeconds: TimeInterval = 2.0,
+    condition: @MainActor () async -> Bool
+) async throws {
+    let deadline = Date().addingTimeInterval(timeoutSeconds)
+    while Date() < deadline {
+        if await condition() {
+            return
+        }
+        try await Task.sleep(nanoseconds: 15_000_000)
+    }
+    throw TestFailure(message: "condition did not become true before timeout", file: #fileID, line: #line)
+}
+
+private func auditExpect(
+    _ condition: @autoclosure () -> Bool,
+    _ message: String,
+    file: String = #fileID,
+    line: Int = #line
+) throws {
+    if !condition() {
+        throw TestFailure(message: message, file: file, line: line)
+    }
+}
+
+private func auditExpectEqual<T: Equatable>(
+    _ lhs: T,
+    _ rhs: T,
+    file: String = #fileID,
+    line: Int = #line
+) throws {
+    if lhs != rhs {
+        throw TestFailure(message: "expected \(lhs) to equal \(rhs)", file: file, line: line)
+    }
+}

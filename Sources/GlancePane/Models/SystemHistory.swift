@@ -42,6 +42,7 @@ struct SystemHistorySample: Equatable, Identifiable {
 final class MetricHistoryStore {
     private var samples: [SystemHistorySample] = []
     private var lastSampleDate: Date?
+    private var earliestTimestamp: Date?
 
     func record(snapshot: SystemSnapshot, config: HistoryConfig, at now: Date = Date()) -> SystemHistory {
         let config = config.normalized()
@@ -56,11 +57,12 @@ final class MetricHistoryStore {
                 return current(windowSeconds: config.durationSeconds, now: now)
             }
             if elapsed > config.sampleIntervalSeconds * 2.5 {
-                samples.append(.gap(at: lastSampleDate.addingTimeInterval(config.sampleIntervalSeconds)))
+                let gapTimestamp = lastSampleDate.addingTimeInterval(config.sampleIntervalSeconds)
+                appendSample(.gap(at: gapTimestamp))
             }
         }
 
-        samples.append(
+        appendSample(
             SystemHistorySample(
                 timestamp: now,
                 cpuUser: snapshot.state(for: .vitals).isActive ? snapshot.cpu.userUsage : nil,
@@ -83,6 +85,18 @@ final class MetricHistoryStore {
     func reset() {
         samples.removeAll(keepingCapacity: true)
         lastSampleDate = nil
+        earliestTimestamp = nil
+    }
+
+    private func appendSample(_ sample: SystemHistorySample) {
+        samples.append(sample)
+        if let earliest = earliestTimestamp {
+            if sample.timestamp < earliest {
+                earliestTimestamp = sample.timestamp
+            }
+        } else {
+            earliestTimestamp = sample.timestamp
+        }
     }
 
     private func current(windowSeconds: TimeInterval, now: Date) -> SystemHistory {
@@ -91,7 +105,10 @@ final class MetricHistoryStore {
     }
 
     private func trim(windowSeconds: TimeInterval, now: Date) {
+        guard let earliest = earliestTimestamp else { return }
         let cutoff = now.addingTimeInterval(-windowSeconds)
+        guard earliest < cutoff else { return }
         samples.removeAll { $0.timestamp < cutoff }
+        earliestTimestamp = samples.map(\.timestamp).min()
     }
 }

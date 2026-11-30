@@ -98,6 +98,7 @@ final class MouseClickShield {
 
         if let eventTap {
             CGEvent.tapEnable(tap: eventTap, enable: false)
+            CFMachPortInvalidate(eventTap)
         }
 
         runLoopSource = nil
@@ -146,18 +147,15 @@ final class MouseClickShield {
             return Unmanaged.passUnretained(event)
         }
 
-        let location = appKitLocation(fromQuartzLocation: event.location)
-        let shouldSwallow = shouldSwallow(eventType: eventType, location: location)
-
-        if shouldSwallow {
-            let handler = handler
-            Task { @MainActor in
-                handler(eventType, location)
-            }
-            return nil
+        guard let location = swallowLocationIfNeeded(eventType: eventType, quartzLocation: event.location) else {
+            return Unmanaged.passUnretained(event)
         }
 
-        return Unmanaged.passUnretained(event)
+        let handler = handler
+        Task { @MainActor in
+            handler(eventType, location)
+        }
+        return nil
     }
 
     private static func nsEventType(for type: CGEventType) -> NSEvent.EventType? {
@@ -179,11 +177,26 @@ final class MouseClickShield {
         }
     }
 
-    private func appKitLocation(fromQuartzLocation location: CGPoint) -> CGPoint {
+    private func swallowLocationIfNeeded(eventType: NSEvent.EventType, quartzLocation: CGPoint) -> CGPoint? {
         lock.lock()
-        let mappings = screenMappings
+        guard isEnabled else {
+            gestureState.reset()
+            lock.unlock()
+            return nil
+        }
+
+        let location = Self.appKitLocation(fromQuartzLocation: quartzLocation, mappings: screenMappings)
+        let isInside = windowFrame.contains(location)
+        let shouldSwallow = gestureState.shouldSwallow(eventType: eventType, isInside: isInside)
         lock.unlock()
 
+        return shouldSwallow ? location : nil
+    }
+
+    private static func appKitLocation(
+        fromQuartzLocation location: CGPoint,
+        mappings: [ScreenMapping]
+    ) -> CGPoint {
         guard let mapping = mappings.first(where: { $0.quartzBounds.contains(location) }) else {
             let mainHeight = CGDisplayBounds(CGMainDisplayID()).height
             return CGPoint(x: location.x, y: mainHeight - location.y)
@@ -194,18 +207,5 @@ final class MouseClickShield {
             x: location.x,
             y: mapping.appKitFrame.maxY - relativeY
         )
-    }
-
-    private func shouldSwallow(eventType: NSEvent.EventType, location: CGPoint) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-
-        guard isEnabled else {
-            gestureState.reset()
-            return false
-        }
-
-        let isInside = windowFrame.contains(location)
-        return gestureState.shouldSwallow(eventType: eventType, isInside: isInside)
     }
 }
