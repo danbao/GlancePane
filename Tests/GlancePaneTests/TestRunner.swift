@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Darwin
 import Foundation
 import SwiftUI
@@ -304,11 +305,15 @@ struct GlancePaneTestRunner {
             TestCase("config reload ignores stale stock response") {
                 try await testConfigReloadIgnoresStaleStockResponse()
             },
+            TestCase("weather endpoints fetch concurrently and cache date formatters") {
+                try await testWeatherConcurrentEndpointsAndFormatterCache()
+            },
             TestCase("dashboard page components render at 1280x720") {
                 try await testDashboardPageSnapshots()
             }
         ]
         tests.append(contentsOf: dashboardCompositionTestCases())
+        tests.append(contentsOf: auditOptimizationTestCases())
 
         let filter = ProcessInfo.processInfo.environment["GLANCEPANE_TEST_FILTER"] ?? ""
         let selectedTests = tests.filter { filter.isEmpty || $0.name.localizedCaseInsensitiveContains(filter) }
@@ -1585,6 +1590,7 @@ private func testOpenMeteoGeocodingSeparatesNamesAndCoordinates() async throws {
     let store = ConfigStore(configDirectoryURL: directory)
     var config = AppConfig.default
     config.weather.location = WeatherLocationConfig(name: "Berlin", longitude: nil, latitude: nil)
+    let lock = NSLock()
     var geocodingRequests = 0
     var geocodingReceivedName = false
     var dataEndpointsReceivedCoordinates = 0
@@ -1593,10 +1599,12 @@ private func testOpenMeteoGeocodingSeparatesNamesAndCoordinates() async throws {
         let query = request.url?.query ?? ""
         switch request.url?.host {
         case "geocoding-api.open-meteo.com":
-            geocodingRequests += 1
-            geocodingReceivedName = query.contains("name=Berlin")
-                && !query.contains("latitude=")
-                && !query.contains("longitude=")
+            lock.withLock {
+                geocodingRequests += 1
+                geocodingReceivedName = query.contains("name=Berlin")
+                    && !query.contains("latitude=")
+                    && !query.contains("longitude=")
+            }
             return try httpResponse(
                 for: request,
                 json: "{\"results\":[{\"id\":2950159,\"name\":\"Berlin canonical\",\"latitude\":52.52,\"longitude\":13.41}]}"
@@ -1605,7 +1613,7 @@ private func testOpenMeteoGeocodingSeparatesNamesAndCoordinates() async throws {
             if query.contains("latitude=52.52")
                 && query.contains("longitude=13.41")
                 && !query.contains("name=") {
-                dataEndpointsReceivedCoordinates += 1
+                lock.withLock { dataEndpointsReceivedCoordinates += 1 }
             }
             return try httpResponse(
                 for: request,
@@ -1615,7 +1623,7 @@ private func testOpenMeteoGeocodingSeparatesNamesAndCoordinates() async throws {
             if query.contains("latitude=52.52")
                 && query.contains("longitude=13.41")
                 && !query.contains("name=") {
-                dataEndpointsReceivedCoordinates += 1
+                lock.withLock { dataEndpointsReceivedCoordinates += 1 }
             }
             return try httpResponse(for: request, json: "{\"current\":{\"us_aqi\":35}}")
         default:
@@ -1833,6 +1841,58 @@ private func testQWeatherRejectsOpenMeteoCache() async throws {
         try expectEqual(snapshot.timeZoneIdentifier, nil)
     case .failure(let error):
         throw TestFailure(message: "QWeather should not inherit Open-Meteo cache, got \(error)", file: #fileID, line: #line)
+    }
+}
+
+private func testWeatherConcurrentEndpointsAndFormatterCache() async throws {
+    let tz = TimeZone(secondsFromGMT: 7200)
+    let firstFormatter = DateFormatter.cached(format: "yyyy-MM-dd'T'HH:mm", timeZone: tz)
+    let secondFormatter = DateFormatter.cached(format: "yyyy-MM-dd'T'HH:mm", timeZone: tz)
+    try expect(firstFormatter === secondFormatter, "DateFormatter.cached should reuse thread-local formatter instances")
+    try expect(ISO8601DateFormatter.cached() === ISO8601DateFormatter.cached(), "ISO8601DateFormatter.cached should reuse thread-local formatter instances")
+
+    let directory = try makeTestDirectory("weather-concurrent")
+    let store = ConfigStore(configDirectoryURL: directory)
+    var config = AppConfig.default
+    config.weather.location = WeatherLocationConfig(name: "", longitude: 13.41, latitude: 52.52)
+
+    let lock = NSLock()
+    var inFlight = 0
+    var maxConcurrentInFlight = 0
+
+    let client = MockHTTPClient { request in
+        lock.withLock {
+            inFlight += 1
+            if inFlight > maxConcurrentInFlight {
+                maxConcurrentInFlight = inFlight
+            }
+        }
+        try await Task.sleep(nanoseconds: 40_000_000)
+        lock.withLock {
+            inFlight -= 1
+        }
+        switch request.url?.host {
+        case "api.open-meteo.com":
+            return try httpResponse(
+                for: request,
+                json: "{\"timezone\":\"Europe/Berlin\",\"current\":{\"time\":\"2026-07-25T10:00\",\"temperature_2m\":22,\"weather_code\":0}}"
+            )
+        case "air-quality-api.open-meteo.com":
+            return try httpResponse(for: request, json: "{\"current\":{\"us_aqi\":30}}")
+        default:
+            throw URLError(.badURL)
+        }
+    }
+
+    let service = WeatherService(cacheURL: store.weatherCacheURL, client: client)
+    let result = await service.fetch(config: config)
+    switch result {
+    case .success(let snapshot):
+        try expectEqual(snapshot.current?.temperatureCelsius, 22)
+        try expectEqual(snapshot.airQuality?.aqi, 30)
+        try expectEqual(maxConcurrentInFlight, 2)
+    case .failure(let error):
+        throw TestFailure(message: "concurrent weather fetch should succeed, got \(error)", file: #fileID, line: #line)
     }
 }
 
@@ -2481,6 +2541,26 @@ private func testProcessCPUPercent() throws {
     try expectEqual(ProcessCollector.cpuPercent(current: 2_000_000_000, previous: nil, elapsedSeconds: 1), 0)
     try expectEqual(ProcessCollector.cpuPercent(current: 2_000_000_000, previous: 1_000_000_000, elapsedSeconds: 2), 50)
     try expectEqual(ProcessCollector.cpuPercent(current: 500, previous: 1_000, elapsedSeconds: 1), 0)
+
+    var nameLookups: [Int32] = []
+    var candidates = (1...100).map { pid in
+        ProcessCollector.Candidate(
+            pid: Int32(pid),
+            cpuPercent: Double(pid),
+            memoryBytes: UInt64(pid) * 1_024
+        )
+    }
+    // Add an exact tie at the top to verify alphabetical tie-breaking and caching.
+    candidates.append(ProcessCollector.Candidate(pid: 101, cpuPercent: 100, memoryBytes: 100 * 1_024))
+
+    let top = ProcessCollector.selectTopProcesses(candidates, limit: 5) { pid in
+        nameLookups.append(pid)
+        return pid == 101 ? "Alpha" : "Process-\(pid)"
+    }
+    try expectEqual(top.map(\.pid), [101, 100, 99, 98, 97])
+    try expectEqual(top.first?.name, "Alpha")
+    try expectEqual(Set(nameLookups), Set([101, 100, 99, 98, 97]))
+    try expectEqual(nameLookups.count, 5)
 }
 
 private func testMetricHistoryGapsAndTrimming() throws {
@@ -3117,6 +3197,19 @@ private func testAppearanceChangesPreserveRunningState() async throws {
     try expectEqual(model.weatherStatus, .live)
     try expectEqual(model.weatherSnapshot, previous)
     try expect(model.isResting, "appearance changes must preserve the rest period")
+
+    var changeEvents = 0
+    let cancellable = model.objectWillChange.sink { _ in changeEvents += 1 }
+    defer { _ = cancellable }
+
+    model.recordActivity(at: Date())
+    try expectEqual(model.isResting, false)
+    try expectEqual(model.dimOpacity, 0)
+    try expect(changeEvents > 0, "exiting rest should publish state changes")
+
+    changeEvents = 0
+    model.recordActivity(at: Date())
+    try expectEqual(changeEvents, 0)
 }
 
 @MainActor

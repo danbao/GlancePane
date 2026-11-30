@@ -125,9 +125,13 @@ struct HistoryConfig: Codable, Equatable {
     func normalized() -> HistoryConfig {
         var copy = self
         let allowedDurations: [TimeInterval] = [600, 1_800, 3_600]
-        copy.durationSeconds = allowedDurations.min(by: {
-            abs($0 - copy.durationSeconds) < abs($1 - copy.durationSeconds)
-        }) ?? Self.default.durationSeconds
+        if copy.durationSeconds.isFinite {
+            copy.durationSeconds = allowedDurations.min(by: {
+                abs($0 - copy.durationSeconds) < abs($1 - copy.durationSeconds)
+            }) ?? Self.default.durationSeconds
+        } else {
+            copy.durationSeconds = Self.default.durationSeconds
+        }
         if !copy.sampleIntervalSeconds.isFinite || copy.sampleIntervalSeconds < 1 {
             copy.sampleIntervalSeconds = Self.default.sampleIntervalSeconds
         }

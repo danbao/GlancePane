@@ -6,7 +6,18 @@ final class SettingsViewModel: ObservableObject {
     @Published private(set) var config: AppConfig
     @Published private(set) var displays: [DisplayDescriptor]
     @Published private(set) var loginStatus: LoginItemStatus
+    @Published private(set) var detectedCodexExecutablePath: String?
     @Published var loginError: String?
+
+    @Published var draftNetworkHost: String
+    @Published var draftCodexExecutablePath: String
+    @Published var draftCodexHomePath: String
+    @Published var draftMarketSymbols: String
+    @Published var draftWeatherLocationName: String
+    @Published var draftQWeatherApiHost: String
+    @Published var draftQWeatherKeyID: String
+    @Published var draftQWeatherProjectID: String
+    @Published var draftQWeatherPrivateKeyPath: String
 
     private let onConfigChange: (AppConfig) -> Void
     private let onLoginChange: (Bool) throws -> Void
@@ -35,6 +46,18 @@ final class SettingsViewModel: ObservableObject {
         self.config = config
         self.displays = displays
         self.loginStatus = loginStatus
+        self.detectedCodexExecutablePath = CodexExecutableResolver.executableURL(
+            configuredPath: config.agents.codex.executablePath
+        )?.path
+        self.draftNetworkHost = config.system.networkQuality.host
+        self.draftCodexExecutablePath = config.agents.codex.executablePath ?? ""
+        self.draftCodexHomePath = config.agents.codex.codexHomePath ?? ""
+        self.draftMarketSymbols = config.market.symbols.joined(separator: ", ")
+        self.draftWeatherLocationName = config.weather.location.name
+        self.draftQWeatherApiHost = config.weather.qweather.apiHost
+        self.draftQWeatherKeyID = config.weather.qweather.keyID
+        self.draftQWeatherProjectID = config.weather.qweather.projectID
+        self.draftQWeatherPrivateKeyPath = config.weather.qweather.privateKeyPath
         self.onConfigChange = onConfigChange
         self.onLoginChange = onLoginChange
         self.onOpenLoginSettings = onOpenLoginSettings
@@ -47,10 +70,15 @@ final class SettingsViewModel: ObservableObject {
     }
 
     func refresh(config: AppConfig, displays: [DisplayDescriptor], loginStatus: LoginItemStatus) {
+        let previousExecutable = self.config.agents.codex.executablePath
         self.config = config
         self.displays = displays
         self.loginStatus = loginStatus
         loginError = nil
+        syncDrafts(from: config)
+        if previousExecutable != config.agents.codex.executablePath || detectedCodexExecutablePath == nil {
+            refreshDetectedCodexExecutable()
+        }
     }
 
     func binding<Value>(_ keyPath: WritableKeyPath<AppConfig, Value>) -> Binding<Value> {
@@ -91,6 +119,15 @@ final class SettingsViewModel: ObservableObject {
     var unresolvedDisplayLabel: String? {
         guard config.display.targetID == nil, !config.display.targetName.isEmpty else { return nil }
         return "Unavailable: \(config.display.targetName)"
+    }
+
+    var disconnectedConfiguredDisplay: (id: String, label: String)? {
+        guard let targetID = config.display.targetID,
+              !displays.contains(where: { $0.persistentID == targetID }) else {
+            return nil
+        }
+        let name = config.display.targetName.isEmpty ? targetID : config.display.targetName
+        return (targetID, "Unavailable: \(name)")
     }
 
     func pageBinding(_ page: DashboardPage) -> Binding<Bool> {
@@ -134,30 +171,117 @@ final class SettingsViewModel: ObservableObject {
     }
 
     var marketSymbols: String {
-        get { config.market.symbols.joined(separator: ", ") }
+        get { draftMarketSymbols }
         set {
-            update { config in
-                config.market.symbols = newValue.split(separator: ",").map(String.init)
-            }
+            draftMarketSymbols = newValue
+            commitMarketSettings()
         }
     }
 
     var codexExecutablePath: String {
-        get { config.agents.codex.executablePath ?? "" }
-        set { update { $0.agents.codex.executablePath = newValue.isEmpty ? nil : newValue } }
+        get { draftCodexExecutablePath }
+        set {
+            draftCodexExecutablePath = newValue
+            commitCodexSettings()
+        }
     }
 
     var codexHomePath: String {
-        get { config.agents.codex.codexHomePath ?? "" }
-        set { update { $0.agents.codex.codexHomePath = newValue.isEmpty ? nil : newValue } }
-    }
-
-    var detectedCodexExecutablePath: String? {
-        CodexExecutableResolver.executableURL(configuredPath: config.agents.codex.executablePath)?.path
+        get { draftCodexHomePath }
+        set {
+            draftCodexHomePath = newValue
+            commitCodexSettings()
+        }
     }
 
     var effectiveCodexHomePath: String {
-        CodexExecutableResolver.codexHomeURL(configuredPath: config.agents.codex.codexHomePath).path
+        let candidate = draftCodexHomePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        return CodexExecutableResolver.codexHomeURL(configuredPath: candidate.isEmpty ? nil : candidate).path
+    }
+
+    var hasPendingNetworkChanges: Bool {
+        draftNetworkHost.trimmingCharacters(in: .whitespacesAndNewlines) != config.system.networkQuality.host
+    }
+
+    var hasPendingCodexChanges: Bool {
+        let executable = normalizedOptionalPath(draftCodexExecutablePath)
+        let home = normalizedOptionalPath(draftCodexHomePath)
+        return executable != config.agents.codex.executablePath
+            || home != config.agents.codex.codexHomePath
+    }
+
+    var hasPendingMarketChanges: Bool {
+        let parsed = draftMarketSymbols.split(separator: ",").map(String.init)
+        var candidate = config.market
+        candidate.symbols = parsed
+        return candidate.normalized().symbols != config.market.symbols
+    }
+
+    var hasPendingWeatherChanges: Bool {
+        var candidate = config.weather
+        candidate.location.name = draftWeatherLocationName
+        candidate.qweather.apiHost = draftQWeatherApiHost
+        candidate.qweather.keyID = draftQWeatherKeyID
+        candidate.qweather.projectID = draftQWeatherProjectID
+        candidate.qweather.privateKeyPath = draftQWeatherPrivateKeyPath
+        let normalized = candidate.normalized()
+        return normalized.location.name != config.weather.location.name
+            || normalized.qweather != config.weather.qweather
+    }
+
+    func commitNetworkSettings() {
+        update { config in
+            config.system.networkQuality.host = draftNetworkHost
+        }
+        draftNetworkHost = config.system.networkQuality.host
+    }
+
+    func commitCodexSettings() {
+        update { config in
+            config.agents.codex.executablePath = normalizedOptionalPath(draftCodexExecutablePath)
+            config.agents.codex.codexHomePath = normalizedOptionalPath(draftCodexHomePath)
+        }
+        draftCodexExecutablePath = config.agents.codex.executablePath ?? ""
+        draftCodexHomePath = config.agents.codex.codexHomePath ?? ""
+        refreshDetectedCodexExecutable()
+    }
+
+    func commitMarketSettings() {
+        update { config in
+            config.market.symbols = draftMarketSymbols.split(separator: ",").map(String.init)
+        }
+        draftMarketSymbols = config.market.symbols.joined(separator: ", ")
+    }
+
+    func commitWeatherSettings() {
+        update { config in
+            config.weather.location.name = draftWeatherLocationName
+            config.weather.qweather.apiHost = draftQWeatherApiHost
+            config.weather.qweather.keyID = draftQWeatherKeyID
+            config.weather.qweather.projectID = draftQWeatherProjectID
+            config.weather.qweather.privateKeyPath = draftQWeatherPrivateKeyPath
+        }
+        draftWeatherLocationName = config.weather.location.name
+        draftQWeatherApiHost = config.weather.qweather.apiHost
+        draftQWeatherKeyID = config.weather.qweather.keyID
+        draftQWeatherProjectID = config.weather.qweather.projectID
+        draftQWeatherPrivateKeyPath = config.weather.qweather.privateKeyPath
+    }
+
+    func commitAllDrafts() {
+        update { config in
+            config.system.networkQuality.host = draftNetworkHost
+            config.agents.codex.executablePath = normalizedOptionalPath(draftCodexExecutablePath)
+            config.agents.codex.codexHomePath = normalizedOptionalPath(draftCodexHomePath)
+            config.market.symbols = draftMarketSymbols.split(separator: ",").map(String.init)
+            config.weather.location.name = draftWeatherLocationName
+            config.weather.qweather.apiHost = draftQWeatherApiHost
+            config.weather.qweather.keyID = draftQWeatherKeyID
+            config.weather.qweather.projectID = draftQWeatherProjectID
+            config.weather.qweather.privateKeyPath = draftQWeatherPrivateKeyPath
+        }
+        syncDrafts(from: config)
+        refreshDetectedCodexExecutable()
     }
 
     func setLaunchAtLogin(_ enabled: Bool) {
@@ -178,13 +302,45 @@ final class SettingsViewModel: ObservableObject {
     func importConfig() { onImportConfig() }
     func exportConfig() { onExportConfig() }
     func resetConfig() { onResetConfig() }
-    func reconnectCodex() { onReconnectCodex() }
-    func openCodexFolder() { onOpenCodexFolder() }
+    func reconnectCodex() {
+        commitCodexSettings()
+        onReconnectCodex()
+    }
+    func openCodexFolder() {
+        commitCodexSettings()
+        onOpenCodexFolder()
+    }
     func useAutomaticCodexPaths() {
         update {
             $0.agents.codex.executablePath = nil
             $0.agents.codex.codexHomePath = nil
         }
+        draftCodexExecutablePath = ""
+        draftCodexHomePath = ""
+        refreshDetectedCodexExecutable()
+    }
+
+    private func syncDrafts(from config: AppConfig) {
+        draftNetworkHost = config.system.networkQuality.host
+        draftCodexExecutablePath = config.agents.codex.executablePath ?? ""
+        draftCodexHomePath = config.agents.codex.codexHomePath ?? ""
+        draftMarketSymbols = config.market.symbols.joined(separator: ", ")
+        draftWeatherLocationName = config.weather.location.name
+        draftQWeatherApiHost = config.weather.qweather.apiHost
+        draftQWeatherKeyID = config.weather.qweather.keyID
+        draftQWeatherProjectID = config.weather.qweather.projectID
+        draftQWeatherPrivateKeyPath = config.weather.qweather.privateKeyPath
+    }
+
+    private func refreshDetectedCodexExecutable() {
+        detectedCodexExecutablePath = CodexExecutableResolver.executableURL(
+            configuredPath: config.agents.codex.executablePath
+        )?.path
+    }
+
+    private func normalizedOptionalPath(_ value: String) -> String? {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
     }
 
     private func update(_ mutate: (inout AppConfig) -> Void) {
@@ -198,7 +354,7 @@ final class SettingsViewModel: ObservableObject {
 }
 
 @MainActor
-final class SettingsWindowController: NSWindowController {
+final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     let viewModel: SettingsViewModel
 
     init(viewModel: SettingsViewModel) {
@@ -216,10 +372,15 @@ final class SettingsWindowController: NSWindowController {
         window.isReleasedWhenClosed = false
         window.center()
         super.init(window: window)
+        window.delegate = self
     }
 
     required init?(coder: NSCoder) {
         nil
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        viewModel.commitAllDrafts()
     }
 }
 
@@ -247,7 +408,7 @@ private enum SettingsSection: String, CaseIterable, Identifiable {
 
 private struct SettingsView: View {
     @ObservedObject var model: SettingsViewModel
-    @State private var selection: SettingsSection? = .dashboard
+    @ViewState private var selection: SettingsSection? = .dashboard
 
     var body: some View {
         NavigationSplitView {
@@ -270,11 +431,15 @@ private struct SettingsView: View {
             .padding(24)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
+        .onChange(of: selection) { _, _ in
+            model.commitAllDrafts()
+        }
     }
 }
 
 private struct DashboardSettingsView: View {
     @ObservedObject var model: SettingsViewModel
+    private let presetRotationIntervals: [TimeInterval] = [15, 30, 60, 90, 120]
 
     var body: some View {
         Form {
@@ -302,6 +467,10 @@ private struct DashboardSettingsView: View {
                     Text("60 seconds").tag(TimeInterval(60))
                     Text("90 seconds").tag(TimeInterval(90))
                     Text("2 minutes").tag(TimeInterval(120))
+                    if !presetRotationIntervals.contains(model.config.pages.rotation.intervalSeconds) {
+                        Text("Custom (\(Int(model.config.pages.rotation.intervalSeconds.rounded()))s)")
+                            .tag(model.config.pages.rotation.intervalSeconds)
+                    }
                 }
             }
         }
@@ -311,6 +480,7 @@ private struct DashboardSettingsView: View {
 
 private struct MonitoringSettingsView: View {
     @ObservedObject var model: SettingsViewModel
+    private let presetProcessIntervals: [TimeInterval] = [2, 5, 10]
 
     var body: some View {
         Form {
@@ -331,12 +501,23 @@ private struct MonitoringSettingsView: View {
                     Text("2 seconds").tag(TimeInterval(2))
                     Text("5 seconds").tag(TimeInterval(5))
                     Text("10 seconds").tag(TimeInterval(10))
+                    if !presetProcessIntervals.contains(model.config.system.processes.refreshIntervalSeconds) {
+                        Text("Custom (\(Int(model.config.system.processes.refreshIntervalSeconds.rounded()))s)")
+                            .tag(model.config.system.processes.refreshIntervalSeconds)
+                    }
                 }
             }
             Section("Network Quality") {
                 Toggle("TCP Latency Probe", isOn: model.binding(\.system.networkQuality.enabled))
-                TextField("Host", text: model.binding(\.system.networkQuality.host))
+                TextField("Host", text: $model.draftNetworkHost)
+                    .onSubmit { model.commitNetworkSettings() }
                 TextField("Port", value: model.binding(\.system.networkQuality.port), format: .number)
+                if model.hasPendingNetworkChanges {
+                    HStack {
+                        Spacer()
+                        Button("Apply Host", action: model.commitNetworkSettings)
+                    }
+                }
             }
             Section("Health Thresholds") {
                 Stepper(value: model.binding(\.system.thresholds.cpuHighPercent), in: 50...100, step: 5) {
@@ -366,16 +547,18 @@ private struct AgentsSettingsView: View {
                     LabeledContent("Detected CLI", value: path)
                         .lineLimit(1)
                 }
-                TextField(
-                    "Executable Path (auto when blank)",
-                    text: Binding(get: { model.codexExecutablePath }, set: { model.codexExecutablePath = $0 })
-                )
-                TextField(
-                    "Codex Home (auto when blank)",
-                    text: Binding(get: { model.codexHomePath }, set: { model.codexHomePath = $0 })
-                )
+                TextField("Executable Path (auto when blank)", text: $model.draftCodexExecutablePath)
+                    .onSubmit { model.commitCodexSettings() }
+                TextField("Codex Home (auto when blank)", text: $model.draftCodexHomePath)
+                    .onSubmit { model.commitCodexSettings() }
                 LabeledContent("Effective Home", value: model.effectiveCodexHomePath)
                     .lineLimit(1)
+                if model.hasPendingCodexChanges {
+                    HStack {
+                        Spacer()
+                        Button("Apply Paths", action: model.commitCodexSettings)
+                    }
+                }
             }
 
             Section("Session Display") {
@@ -439,6 +622,9 @@ private struct BehaviorSettingsView: View {
             Section("Display") {
                 Picker("Target Display", selection: model.displaySelectionBinding) {
                     Text("Automatic (Smallest Secondary)").tag("")
+                    if let disconnected = model.disconnectedConfiguredDisplay {
+                        Text(disconnected.label).tag(disconnected.id)
+                    }
                     if let unresolved = model.unresolvedDisplayLabel {
                         Text(unresolved).tag("legacy:\(model.config.display.targetName)")
                     }
@@ -485,22 +671,41 @@ private struct DataSettingsView: View {
         Form {
             Section("Market") {
                 Toggle("Market Data", isOn: model.binding(\.market.enabled))
-                TextField("Symbols", text: Binding(get: { model.marketSymbols }, set: { model.marketSymbols = $0 }))
+                TextField("Symbols", text: $model.draftMarketSymbols)
+                    .onSubmit { model.commitMarketSettings() }
+                if model.hasPendingMarketChanges {
+                    HStack {
+                        Spacer()
+                        Button("Apply Symbols", action: model.commitMarketSettings)
+                    }
+                }
             }
             Section("Weather") {
                 Picker("Provider", selection: model.binding(\.weather.provider)) {
                     Text("Open-Meteo (no key needed)").tag(WeatherProvider.openMeteo)
                     Text("QWeather").tag(WeatherProvider.qweather)
                 }
-                TextField("Location", text: model.binding(\.weather.location.name))
+                TextField("Location", text: $model.draftWeatherLocationName)
+                    .onSubmit { model.commitWeatherSettings() }
                 TextField("Longitude", value: model.binding(\.weather.location.longitude), format: .number)
                 TextField("Latitude", value: model.binding(\.weather.location.latitude), format: .number)
 
                 if model.config.weather.provider == .qweather {
-                    TextField("QWeather API Host", text: model.binding(\.weather.qweather.apiHost))
-                    TextField("QWeather Key ID", text: model.binding(\.weather.qweather.keyID))
-                    TextField("QWeather Project ID", text: model.binding(\.weather.qweather.projectID))
-                    TextField("Private Key Path", text: model.binding(\.weather.qweather.privateKeyPath))
+                    TextField("QWeather API Host", text: $model.draftQWeatherApiHost)
+                        .onSubmit { model.commitWeatherSettings() }
+                    TextField("QWeather Key ID", text: $model.draftQWeatherKeyID)
+                        .onSubmit { model.commitWeatherSettings() }
+                    TextField("QWeather Project ID", text: $model.draftQWeatherProjectID)
+                        .onSubmit { model.commitWeatherSettings() }
+                    TextField("Private Key Path", text: $model.draftQWeatherPrivateKeyPath)
+                        .onSubmit { model.commitWeatherSettings() }
+                }
+
+                if model.hasPendingWeatherChanges {
+                    HStack {
+                        Spacer()
+                        Button("Apply Weather Settings", action: model.commitWeatherSettings)
+                    }
                 }
             }
             Section("Configuration") {

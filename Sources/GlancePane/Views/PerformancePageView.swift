@@ -57,8 +57,9 @@ private struct PerformanceCPUView: View {
                 }
 
                 HistorySparkline(
-                    primary: history.samples.map(\.cpuUser),
-                    secondary: history.samples.map(\.cpuSystem),
+                    samples: history.samples,
+                    primary: \.cpuUser,
+                    secondary: \.cpuSystem,
                     primaryColor: theme.blue,
                     secondaryColor: theme.red,
                     fixedMaximum: 1
@@ -119,6 +120,7 @@ private struct PerformanceGPUView: View {
     let scale: CGFloat
 
     private var state: SystemMetricState { snapshot.state(for: .gpu) }
+    private var gpuTemperature: Double? { snapshot.thermal.gpuTemperatureCelsius ?? snapshot.gpu.temperatureCelsius }
 
     var body: some View {
         MonitorPanel(
@@ -144,7 +146,8 @@ private struct PerformanceGPUView: View {
                 }
 
                 HistorySparkline(
-                    primary: history.samples.map(\.gpuUsage),
+                    samples: history.samples,
+                    primary: \.gpuUsage,
                     primaryColor: theme.blue,
                     fixedMaximum: 1
                 )
@@ -152,7 +155,7 @@ private struct PerformanceGPUView: View {
 
                 HStack(spacing: 15 * scale) {
                     GPUDetail(label: "MEM", value: snapshot.gpu.memoryBytes?.formattedBytes() ?? "N/A", scale: scale)
-                    GPUDetail(label: "TEMP", value: snapshot.gpu.temperatureCelsius?.formattedTemperature(unit: units.temperature) ?? "N/A", scale: scale)
+                    GPUDetail(label: "TEMP", value: gpuTemperature?.formattedTemperature(unit: units.temperature) ?? "N/A", scale: scale)
                     GPUDetail(label: "CLOCK", value: frequency, scale: scale)
                 }
             }

@@ -258,8 +258,14 @@ struct SensorSelection: Equatable {
 }
 
 private final class AppleSMCReader: SMCValueReading {
+    private struct CachedKeyMetadata {
+        let dataType: UInt32
+        let dataSize: UInt32
+    }
+
     private let lock = NSLock()
     private var connection: io_connect_t = 0
+    private var keyMetadataCache: [String: CachedKeyMetadata] = [:]
 
     init() {
         connection = Self.openConnection()
@@ -305,23 +311,35 @@ private final class AppleSMCReader: SMCValueReading {
         if connection != 0 {
             IOServiceClose(connection)
         }
+        keyMetadataCache.removeAll()
         connection = Self.openConnection()
     }
 
     private func readValueUnlocked(for key: String) -> SMCEncodedValue? {
         guard connection != 0, key.utf8.count == 4 else { return nil }
+        let keyCode = Self.fourCharacterCode(key)
         var input = SMCKeyData()
         var output = SMCKeyData()
-        input.key = Self.fourCharacterCode(key)
-        input.data8 = SMCCommand.readKeyInfo.rawValue
+        input.key = keyCode
 
-        guard call(input: &input, output: &output) == kIOReturnSuccess,
-              output.keyInfo.dataSize > 0,
-              output.keyInfo.dataSize <= 32
-        else { return nil }
+        let metadata: CachedKeyMetadata
+        if let cached = keyMetadataCache[key] {
+            metadata = cached
+        } else {
+            input.data8 = SMCCommand.readKeyInfo.rawValue
+            guard call(input: &input, output: &output) == kIOReturnSuccess,
+                  output.keyInfo.dataSize > 0,
+                  output.keyInfo.dataSize <= 32
+            else { return nil }
+            let resolved = CachedKeyMetadata(
+                dataType: output.keyInfo.dataType,
+                dataSize: output.keyInfo.dataSize
+            )
+            keyMetadataCache[key] = resolved
+            metadata = resolved
+        }
 
-        let dataType = output.keyInfo.dataType
-        input.keyInfo.dataSize = output.keyInfo.dataSize
+        input.keyInfo.dataSize = metadata.dataSize
         input.data8 = SMCCommand.readBytes.rawValue
         output = SMCKeyData()
         guard call(input: &input, output: &output) == kIOReturnSuccess,
@@ -330,9 +348,9 @@ private final class AppleSMCReader: SMCValueReading {
 
         var rawBytes = output.bytes
         let bytes = withUnsafeBytes(of: &rawBytes) { buffer in
-            Array(buffer.prefix(Int(input.keyInfo.dataSize)))
+            Array(buffer.prefix(Int(metadata.dataSize)))
         }
-        return SMCEncodedValue(dataType: Self.string(from: dataType), bytes: bytes)
+        return SMCEncodedValue(dataType: Self.string(from: metadata.dataType), bytes: bytes)
     }
 
     private func call(input: inout SMCKeyData, output: inout SMCKeyData) -> kern_return_t {
