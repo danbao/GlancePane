@@ -252,8 +252,7 @@ actor CodexUsageService {
             try await CodexCacheCoordinator.shared.write(
                 data,
                 to: cacheURL,
-                epoch: epoch,
-                fileManager: fileManager
+                epoch: epoch
             )
         } catch {
             Self.logger.error("Failed to cache Codex usage: \(error.localizedDescription, privacy: .private)")
@@ -290,8 +289,7 @@ private final class CodexCacheCoordinator: @unchecked Sendable {
     func write(
         _ data: Data,
         to url: URL,
-        epoch: Int,
-        fileManager: FileManager
+        epoch: Int
     ) async throws {
         guard !Task.isCancelled else { return }
         let key = url.standardizedFileURL.path
@@ -302,7 +300,7 @@ private final class CodexCacheCoordinator: @unchecked Sendable {
                     return
                 }
                 do {
-                    try SecureFileStore.write(data, to: url, fileManager: fileManager)
+                    try SecureFileStore.write(data, to: url)
                     continuation.resume()
                 } catch {
                     continuation.resume(throwing: error)

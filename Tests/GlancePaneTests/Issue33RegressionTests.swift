@@ -20,7 +20,7 @@ func issue33RegressionTestCases() -> [TestCase] {
             try testNetworkCollectorDistinguishesCounterResetFromWrap()
         },
         TestCase("issue 33: custom out-of-range intervals normalize and format safely") {
-            try testCustomOutOfRangeIntervalsNormalizeAndFormatSafely()
+            try await testCustomOutOfRangeIntervalsNormalizeAndFormatSafely()
         },
         TestCase("issue 33: config export supports 214-character and long valid filenames") {
             try testConfigExportSupportsLongValidFilenames()
@@ -561,9 +561,7 @@ private final class Issue33MockHTTPClient: HTTPClient {
 
 private actor Issue33MockMetricsSampler: SystemMetricsSampling {
     func sample(config: AppConfig, force: Bool, at sampledAt: Date) async -> SystemSnapshot {
-        var snap = SystemSnapshot.empty
-        snap.timestamp = sampledAt
-        return snap
+        .empty
     }
 
     func handleSystemWake() async {}
