@@ -9,7 +9,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private let configStore = ConfigStore()
     private let displayManager = DisplayManager()
-    private let loginItemService: LoginItemManaging = LoginItemService()
+    private lazy var loginItemService: LoginItemManaging = LoginItemService(
+        configDirectoryURL: configStore.configDirectoryURL
+    )
     private let screenLockMonitor = ScreenLockMonitor()
     private var dashboardModel: DashboardModel?
     private var window: GlancePaneWindow?
@@ -17,19 +19,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var gestureController: PageGestureController?
     private var settingsWindowController: SettingsWindowController?
     private var startupDisplayRetryTasks: [Task<Void, Never>] = []
+    private var loginItemPreparationTask: Task<Void, Never>?
     private var windowLifecycle = DashboardWindowLifecycleState()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         FontRegistry.registerBundledFonts()
 
         RelaunchPolicy(configDirectoryURL: configStore.configDirectoryURL).resume()
-        do {
-            try loginItemService.prepareForLaunch()
-        } catch {
-            Self.logger.error("Could not migrate login item: \(error.localizedDescription, privacy: .public)")
-        }
-
         let config = configStore.load()
+        loginItemPreparationTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                try await self.loginItemService.prepareForLaunch()
+            } catch is CancellationError {
+                return
+            } catch {
+                Self.logger.error("Could not prepare login item: \(error.localizedDescription, privacy: .private)")
+            }
+            guard !Task.isCancelled else { return }
+            self.settingsWindowController?.viewModel.updateLoginStatus(self.loginItemService.status)
+        }
         let model = DashboardModel(
             config: config,
             configStore: configStore,
@@ -54,6 +63,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        loginItemPreparationTask?.cancel()
+        loginItemPreparationTask = nil
         settingsWindowController?.viewModel.commitAllDrafts()
         dashboardModel?.stop()
         screenLockMonitor.stop()
