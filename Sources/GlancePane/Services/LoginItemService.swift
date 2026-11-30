@@ -332,3 +332,91 @@ final class LoginItemService: LoginItemManaging {
         return "\(version)+\(build)"
     }
 }
+
+@MainActor
+final class LoginItemLaunchCoordinator {
+    nonisolated static let defaultTerminationTimeoutNanoseconds: UInt64 = 5_000_000_000
+
+    private let service: LoginItemManaging
+    private let terminationTimeoutNanoseconds: UInt64
+    private let sleep: @MainActor (UInt64) async throws -> Void
+    private var preparationTask: Task<Void, Never>?
+    private var terminationWaitTask: Task<Void, Never>?
+    private var pendingTerminationReply: (@MainActor (Bool) -> Void)?
+
+    init(
+        service: LoginItemManaging,
+        terminationTimeoutNanoseconds: UInt64 = LoginItemLaunchCoordinator.defaultTerminationTimeoutNanoseconds,
+        sleep: @escaping @MainActor (UInt64) async throws -> Void = { nanoseconds in
+            try await Task.sleep(nanoseconds: nanoseconds)
+        }
+    ) {
+        self.service = service
+        self.terminationTimeoutNanoseconds = terminationTimeoutNanoseconds
+        self.sleep = sleep
+    }
+
+    var isPreparing: Bool {
+        preparationTask != nil
+    }
+
+    func startPreparation(
+        onError: @escaping @MainActor (Error) -> Void,
+        onStatusUpdate: @escaping @MainActor (LoginItemStatus) -> Void
+    ) {
+        guard preparationTask == nil else { return }
+        preparationTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.preparationTask = nil
+                self.finishPendingTerminationIfNeeded()
+            }
+            do {
+                try await self.service.prepareForLaunch()
+            } catch is CancellationError {
+                return
+            } catch {
+                onError(error)
+            }
+            guard !Task.isCancelled else { return }
+            onStatusUpdate(self.service.status)
+        }
+    }
+
+    /// Returns `true` when termination can proceed immediately, or `false` when
+    /// termination is deferred until login-item preparation finishes (or times out).
+    func shouldTerminateImmediately(reply: @escaping @MainActor (Bool) -> Void) -> Bool {
+        guard preparationTask != nil else {
+            return true
+        }
+        if pendingTerminationReply == nil {
+            pendingTerminationReply = reply
+        }
+        if terminationWaitTask == nil {
+            terminationWaitTask = Task { @MainActor [weak self] in
+                guard let self else { return }
+                try? await self.sleep(self.terminationTimeoutNanoseconds)
+                guard !Task.isCancelled else { return }
+                self.preparationTask?.cancel()
+                self.finishPendingTerminationIfNeeded()
+            }
+        }
+        return false
+    }
+
+    func cancelAll() {
+        terminationWaitTask?.cancel()
+        terminationWaitTask = nil
+        preparationTask?.cancel()
+        preparationTask = nil
+        finishPendingTerminationIfNeeded()
+    }
+
+    private func finishPendingTerminationIfNeeded() {
+        terminationWaitTask?.cancel()
+        terminationWaitTask = nil
+        guard let reply = pendingTerminationReply else { return }
+        pendingTerminationReply = nil
+        reply(true)
+    }
+}

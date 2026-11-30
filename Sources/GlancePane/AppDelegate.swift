@@ -12,6 +12,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private lazy var loginItemService: LoginItemManaging = LoginItemService(
         configDirectoryURL: configStore.configDirectoryURL
     )
+    private lazy var loginItemCoordinator = LoginItemLaunchCoordinator(
+        service: loginItemService
+    )
     private let screenLockMonitor = ScreenLockMonitor()
     private var dashboardModel: DashboardModel?
     private var window: GlancePaneWindow?
@@ -19,7 +22,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var gestureController: PageGestureController?
     private var settingsWindowController: SettingsWindowController?
     private var startupDisplayRetryTasks: [Task<Void, Never>] = []
-    private var loginItemPreparationTask: Task<Void, Never>?
     private var windowLifecycle = DashboardWindowLifecycleState()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -27,18 +29,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         RelaunchPolicy(configDirectoryURL: configStore.configDirectoryURL).resume()
         let config = configStore.load()
-        loginItemPreparationTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-            do {
-                try await self.loginItemService.prepareForLaunch()
-            } catch is CancellationError {
-                return
-            } catch {
+        loginItemCoordinator.startPreparation(
+            onError: { error in
                 Self.logger.error("Could not prepare login item: \(error.localizedDescription, privacy: .private)")
+            },
+            onStatusUpdate: { [weak self] status in
+                self?.settingsWindowController?.viewModel.updateLoginStatus(status)
             }
-            guard !Task.isCancelled else { return }
-            self.settingsWindowController?.viewModel.updateLoginStatus(self.loginItemService.status)
-        }
+        )
         let model = DashboardModel(
             config: config,
             configStore: configStore,
@@ -59,12 +57,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         suppressWatchdogRelaunch()
-        return .terminateNow
+        let terminateImmediately = loginItemCoordinator.shouldTerminateImmediately { [weak sender] shouldTerminate in
+            sender?.reply(toApplicationShouldTerminate: shouldTerminate)
+        }
+        return terminateImmediately ? .terminateNow : .terminateLater
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        loginItemPreparationTask?.cancel()
-        loginItemPreparationTask = nil
+        loginItemCoordinator.cancelAll()
         settingsWindowController?.viewModel.commitAllDrafts()
         dashboardModel?.stop()
         screenLockMonitor.stop()
@@ -542,7 +542,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         do {
             try RelaunchPolicy(configDirectoryURL: configStore.configDirectoryURL).suppress()
         } catch {
-            Self.logger.error("Could not suppress watchdog relaunch: \(error.localizedDescription, privacy: .public)")
+            Self.logger.error("Could not suppress watchdog relaunch: \(error.localizedDescription, privacy: .private)")
         }
     }
 
