@@ -37,8 +37,32 @@ func networkRoutingMessageTestCases() -> [TestCase] {
             guard counters == nil else {
                 throw TestFailure(message: "Missing selected interface must allow the alternate reader", file: #fileID, line: #line)
             }
+        },
+        TestCase("network address selector prefers non-link-local IPv4 over IPv6") {
+            try testPreferredInterfaceAddressSelection()
         }
     ]
+}
+
+private func testPreferredInterfaceAddressSelection() throws {
+    var preferred = PreferredInterfaceAddress()
+    preferred.considerNumericAddress("169.254.1.2", family: UInt8(AF_INET))
+    preferred.considerNumericAddress("fe80::1", family: UInt8(AF_INET6))
+    preferred.considerNumericAddress("::1", family: UInt8(AF_INET6))
+    guard preferred.resolved == nil else {
+        throw TestFailure(message: "Link-local and loopback addresses must be ignored", file: #fileID, line: #line)
+    }
+
+    preferred.considerNumericAddress("2001:db8::42", family: UInt8(AF_INET6))
+    guard preferred.resolved == "2001:db8::42" else {
+        throw TestFailure(message: "Expected global IPv6 fallback when no IPv4 exists", file: #fileID, line: #line)
+    }
+
+    preferred.considerNumericAddress("198.51.100.42", family: UInt8(AF_INET))
+    preferred.considerNumericAddress("203.0.113.10", family: UInt8(AF_INET))
+    guard preferred.resolved == "198.51.100.42" else {
+        throw TestFailure(message: "Expected first non-link-local IPv4 to take precedence", file: #fileID, line: #line)
+    }
 }
 
 private func routingInterface(_ name: String, index: UInt16, flags: Int32) -> Data {
