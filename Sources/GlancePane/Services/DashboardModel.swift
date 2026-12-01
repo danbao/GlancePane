@@ -58,12 +58,8 @@ final class DashboardModel: ObservableObject {
     private var presentationPausedAt: Date?
     private var lastPublishedClockMinute: Int?
     private let now: @MainActor () -> Date
-    private var lastActivityDate = Date()
-    private var displayCycleStartDate = Date()
-    private var lastPixelShiftDate = Date.distantPast
+    private var burnInProtection: BurnInProtectionState
     private var lastAutoPageRotationDate = Date()
-    private var restStartedAt: Date?
-    private var pixelShiftStep = 0
 
     init(
         config: AppConfig,
@@ -88,8 +84,7 @@ final class DashboardModel: ObservableObject {
         self.now = now
         let initialTime = now()
         currentDate = initialTime
-        lastActivityDate = initialTime
-        displayCycleStartDate = initialTime
+        burnInProtection = BurnInProtectionState(now: initialTime)
         lastAutoPageRotationDate = initialTime
         quotes = self.stockService.loadCached(symbols: config.market.symbols)
         weatherSnapshot = self.weatherService.loadCached(config: config.weather) ?? .empty
@@ -403,11 +398,8 @@ final class DashboardModel: ObservableObject {
     }
 
     func recordActivity(at now: Date = Date()) {
-        lastActivityDate = now
-        displayCycleStartDate = now
-        restStartedAt = nil
-        setResting(false)
-        setDimOpacity(0)
+        burnInProtection.recordActivity(at: now)
+        syncBurnInPublishedState()
     }
 
     private func tick(forceSystemMetrics: Bool = false) {
@@ -769,7 +761,7 @@ final class DashboardModel: ObservableObject {
         }
 
         let interval = max(5, config.pages.rotation.intervalSeconds)
-        let latestHoldDate = max(lastAutoPageRotationDate, lastActivityDate)
+        let latestHoldDate = max(lastAutoPageRotationDate, burnInProtection.lastActivityDate)
         guard now.timeIntervalSince(latestHoldDate) >= interval else {
             return
         }
@@ -804,172 +796,55 @@ final class DashboardModel: ObservableObject {
 
     private func resetBurnInProtectionDates() {
         let currentTime = now()
-        lastActivityDate = currentTime
-        displayCycleStartDate = currentTime
-        lastPixelShiftDate = .distantPast
+        burnInProtection.reset(at: currentTime)
         lastAutoPageRotationDate = currentTime
-        restStartedAt = nil
-        pixelShiftStep = 0
-        setResting(false)
-        setDimOpacity(0)
-        setContentOffset(.zero)
+        syncBurnInPublishedState()
     }
 
     private func reconcileBurnInProtectionAfterResume(at currentTime: Date) {
         guard let pausedAt = presentationPausedAt else { return }
         presentationPausedAt = nil
         let hiddenDuration = max(0, currentTime.timeIntervalSince(pausedAt))
-        guard hiddenDuration > 0 else { return }
-
-        let protection = config.protection
-        if isResting {
-            if let restStartedAt, currentTime.timeIntervalSince(restStartedAt) >= protection.rest.durationSeconds {
-                finishRest(at: currentTime)
-            }
-            return
+        let adjustment = burnInProtection.reconcileAfterResume(
+            hiddenDuration: hiddenDuration,
+            at: currentTime,
+            protection: config.protection
+        )
+        switch adjustment {
+        case .none:
+            break
+        case .resetTo(let date):
+            lastAutoPageRotationDate = date
+        case .shiftBy(let duration):
+            lastAutoPageRotationDate = lastAutoPageRotationDate.addingTimeInterval(duration)
+        case .exitedRest:
+            Self.logger.notice("Burn-in protection exited rest")
         }
-
-        if hiddenDuration >= protection.rest.durationSeconds {
-            displayCycleStartDate = currentTime
-            lastActivityDate = currentTime
-            lastAutoPageRotationDate = currentTime
-            restStartedAt = nil
-            setResting(false)
-            setDimOpacity(0)
-        } else {
-            displayCycleStartDate = displayCycleStartDate.addingTimeInterval(hiddenDuration)
-            lastActivityDate = lastActivityDate.addingTimeInterval(hiddenDuration)
-            lastAutoPageRotationDate = lastAutoPageRotationDate.addingTimeInterval(hiddenDuration)
-        }
+        syncBurnInPublishedState()
     }
 
     private func updateBurnInProtection(now: Date) {
-        let protection = config.protection
-        guard protection.mode != .off else {
-            setResting(false)
-            restStartedAt = nil
-            setDimOpacity(0)
-            setContentOffset(.zero)
-            return
+        let transition = burnInProtection.tick(at: now, protection: config.protection)
+        switch transition {
+        case .none:
+            break
+        case .enteredRest:
+            Self.logger.notice("Burn-in protection entered rest")
+        case .exitedRest:
+            Self.logger.notice("Burn-in protection exited rest")
         }
-
-        if isResting {
-            guard let restStartedAt else {
-                finishRest(at: now)
-                return
-            }
-
-            if now.timeIntervalSince(restStartedAt) >= protection.rest.durationSeconds {
-                finishRest(at: now)
-            } else {
-                setDimOpacity(1)
-                return
-            }
-        }
-
-        if protection.mode == .strong,
-           now.timeIntervalSince(displayCycleStartDate) >= protection.rest.afterSeconds {
-            enterRest(at: now)
-            return
-        }
-
-        updatePixelShiftIfNeeded(now: now, protection: protection)
-
-        if now.timeIntervalSince(lastActivityDate) >= protection.dim.afterSeconds {
-            setDimOpacity(targetDimOpacity(for: protection))
-        } else {
-            setDimOpacity(0)
-        }
+        syncBurnInPublishedState()
     }
 
-    private func enterRest(at now: Date) {
-        setResting(true)
-        restStartedAt = now
-        setDimOpacity(1)
-        Self.logger.notice("Burn-in protection entered rest")
-    }
-
-    private func finishRest(at now: Date) {
-        lastActivityDate = now
-        displayCycleStartDate = now
-        restStartedAt = nil
-        setResting(false)
-        setDimOpacity(0)
-        lastPixelShiftDate = .distantPast
-        Self.logger.notice("Burn-in protection exited rest")
-    }
-
-    private func updatePixelShiftIfNeeded(now: Date, protection: ProtectionConfig) {
-        let radius = pixelShiftRadius(for: protection)
-        guard radius > 0 else {
-            setContentOffset(.zero)
-            return
+    private func syncBurnInPublishedState() {
+        if isResting != burnInProtection.isResting {
+            isResting = burnInProtection.isResting
         }
-
-        guard now.timeIntervalSince(lastPixelShiftDate) >= protection.pixelShift.intervalSeconds else {
-            return
+        if dimOpacity != burnInProtection.dimOpacity {
+            dimOpacity = burnInProtection.dimOpacity
         }
-
-        pixelShiftStep += 1
-        lastPixelShiftDate = now
-        setContentOffset(Self.pixelShiftOffset(step: pixelShiftStep, radius: radius))
-    }
-
-    private func setResting(_ value: Bool) {
-        if isResting != value {
-            isResting = value
+        if contentOffset != burnInProtection.contentOffset {
+            contentOffset = burnInProtection.contentOffset
         }
-    }
-
-    private func setDimOpacity(_ value: Double) {
-        if dimOpacity != value {
-            dimOpacity = value
-        }
-    }
-
-    private func setContentOffset(_ value: CGSize) {
-        if contentOffset != value {
-            contentOffset = value
-        }
-    }
-
-    private func pixelShiftRadius(for protection: ProtectionConfig) -> Double {
-        switch protection.mode {
-        case .off:
-            return 0
-        case .subtle:
-            return min(protection.pixelShift.pixels, 6)
-        case .strong:
-            return protection.pixelShift.pixels
-        }
-    }
-
-    private func targetDimOpacity(for protection: ProtectionConfig) -> Double {
-        switch protection.mode {
-        case .off:
-            return 0
-        case .subtle:
-            return min(protection.dim.opacity, 0.25)
-        case .strong:
-            return protection.dim.opacity
-        }
-    }
-
-    private static func pixelShiftOffset(step: Int, radius: Double) -> CGSize {
-        let sequence: [(Double, Double)] = [
-            (-1.0, -0.6),
-            (0.5, -1.0),
-            (1.0, 0.4),
-            (-0.3, 1.0),
-            (-0.8, 0.2),
-            (0.9, -0.3),
-            (0.2, 0.8),
-            (0.0, 0.0)
-        ]
-        let point = sequence[step % sequence.count]
-        return CGSize(
-            width: CGFloat(point.0 * radius),
-            height: CGFloat(point.1 * radius)
-        )
     }
 }
