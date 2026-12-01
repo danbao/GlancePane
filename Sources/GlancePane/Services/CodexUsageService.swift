@@ -41,6 +41,7 @@ actor CodexUsageService {
 
     typealias ClientFactory = (URL) -> CodexAccountFetching
     typealias ExecutableResolver = (String?, FileManager) -> URL?
+    typealias CacheDataLoader = @Sendable (URL) async -> Data?
 
     private struct AccountCache: Codable {
         let account: CodexAccountUsage?
@@ -52,20 +53,24 @@ actor CodexUsageService {
     private let fileManager: FileManager
     private let makeClient: ClientFactory
     private let resolveExecutable: ExecutableResolver
+    private let loadCacheData: CacheDataLoader
     private var activeClient: CodexAccountFetching?
     private var activeCacheEpoch: Int?
+    private var activeRunGeneration = 0
     private var stopRequested = false
 
     init(
         cacheURL: URL,
         fileManager: FileManager = .default,
         makeClient: @escaping ClientFactory = { CodexAppServerClient(executableURL: $0) },
-        resolveExecutable: @escaping ExecutableResolver = CodexExecutableResolver.executableURL
+        resolveExecutable: @escaping ExecutableResolver = CodexExecutableResolver.executableURL,
+        loadCacheData: @escaping CacheDataLoader = { try? Data(contentsOf: $0) }
     ) {
         self.cacheURL = cacheURL
         self.fileManager = fileManager
         self.makeClient = makeClient
         self.resolveExecutable = resolveExecutable
+        self.loadCacheData = loadCacheData
     }
 
     func run(
@@ -73,37 +78,64 @@ actor CodexUsageService {
         onUpdate: @escaping @MainActor (CodexUsageSnapshot) -> Void
     ) async {
         guard !Task.isCancelled else { return }
-        stopRequested = false
-        var snapshot = loadCachedSnapshot() ?? .empty
 
         guard config.enabled else {
+            var snapshot = await loadCachedSnapshot() ?? .empty
             snapshot.status = .disabled
             snapshot.message = nil
-            guard !Task.isCancelled && !stopRequested else { return }
+            guard !Task.isCancelled else { return }
             await onUpdate(snapshot)
             return
         }
 
-        let cacheEpoch = await CodexCacheCoordinator.shared.claimEpoch(for: cacheURL)
+        stopRequested = false
+        activeRunGeneration &+= 1
+        let runGeneration = activeRunGeneration
+
+        guard let cacheEpoch = CodexCacheCoordinator.shared.claimEpochIfActive(for: cacheURL) else {
+            return
+        }
         activeCacheEpoch = cacheEpoch
         defer {
             if activeCacheEpoch == cacheEpoch {
                 activeCacheEpoch = nil
             }
         }
-        guard !Task.isCancelled && !stopRequested else { return }
+
+        let cacheURL = self.cacheURL
+        await withTaskCancellationHandler {
+            await self.runActiveLoop(
+                config: config,
+                cacheEpoch: cacheEpoch,
+                runGeneration: runGeneration,
+                onUpdate: onUpdate
+            )
+        } onCancel: {
+            CodexCacheCoordinator.shared.invalidate(epoch: cacheEpoch, for: cacheURL)
+        }
+    }
+
+    private func runActiveLoop(
+        config: CodexAgentConfig,
+        cacheEpoch: Int,
+        runGeneration: Int,
+        onUpdate: @escaping @MainActor (CodexUsageSnapshot) -> Void
+    ) async {
+        guard isRunActive(runGeneration) else { return }
+        var snapshot = await loadCachedSnapshot() ?? .empty
+        guard isRunActive(runGeneration) else { return }
 
         let codexHomeURL = CodexExecutableResolver.codexHomeURL(configuredPath: config.codexHomePath)
         let collector = CodexSessionCollector(codexHomeURL: codexHomeURL, fileManager: fileManager)
         guard let executableURL = resolveExecutable(config.executablePath, fileManager) else {
-            while !Task.isCancelled && !stopRequested {
+            while isRunActive(runGeneration) {
                 snapshot.sessions = collector.collect(
                     limit: config.recentSessionCount,
                     showProjectNames: config.showProjectNames
                 )
                 snapshot.status = snapshot.account == nil ? .setup : .cached
                 snapshot.message = "Codex CLI not found"
-                guard !Task.isCancelled && !stopRequested else { break }
+                guard isRunActive(runGeneration) else { break }
                 await onUpdate(snapshot)
                 do {
                     try await Task.sleep(nanoseconds: 2_000_000_000)
@@ -120,7 +152,7 @@ actor CodexUsageService {
         var nextConnectionAttempt = Date.distantPast
         var failureCount = 0
 
-        while !Task.isCancelled && !stopRequested {
+        while isRunActive(runGeneration) {
             let now = Date()
             snapshot.sessions = collector.collect(
                 limit: config.recentSessionCount,
@@ -137,7 +169,7 @@ actor CodexUsageService {
                         client = created
                         activeClient = created
                         try await created.start()
-                        guard !Task.isCancelled && !stopRequested else { break }
+                        guard isRunActive(runGeneration) else { break }
                     }
 
                     var successfulRequests = 0
@@ -147,34 +179,34 @@ actor CodexUsageService {
                     if usageDue, let client {
                         do {
                             snapshot.account = try await client.fetchUsage()
-                            guard !Task.isCancelled && !stopRequested else { break }
+                            guard isRunActive(runGeneration) else { break }
                             lastUsageRefresh = now
                             successfulRequests += 1
                         } catch is CancellationError {
                             break
                         } catch {
-                            guard !Task.isCancelled && !stopRequested else { break }
+                            guard isRunActive(runGeneration) else { break }
                             errors.append(error)
                             usageFailed = true
                         }
                     }
-                    guard !Task.isCancelled && !stopRequested else { break }
+                    guard isRunActive(runGeneration) else { break }
                     if limitsDue, let client {
                         do {
                             snapshot.rateLimits = try await client.fetchRateLimits()
-                            guard !Task.isCancelled && !stopRequested else { break }
+                            guard isRunActive(runGeneration) else { break }
                             lastLimitsRefresh = now
                             successfulRequests += 1
                         } catch is CancellationError {
                             break
                         } catch {
-                            guard !Task.isCancelled && !stopRequested else { break }
+                            guard isRunActive(runGeneration) else { break }
                             errors.append(error)
                             limitsFailed = true
                         }
                     }
 
-                    guard !Task.isCancelled && !stopRequested else { break }
+                    guard isRunActive(runGeneration) else { break }
                     if successfulRequests > 0 {
                         if usageFailed { lastUsageRefresh = now }
                         if limitsFailed { lastLimitsRefresh = now }
@@ -183,7 +215,7 @@ actor CodexUsageService {
                         snapshot.updatedAt = now
                         failureCount = 0
                         nextConnectionAttempt = .distantPast
-                        await saveCache(snapshot, epoch: cacheEpoch)
+                        await saveCache(snapshot, epoch: cacheEpoch, runGeneration: runGeneration)
                     } else if let error = errors.first {
                         throw error
                     }
@@ -193,7 +225,7 @@ actor CodexUsageService {
                     if let client { await client.stop() }
                     client = nil
                     activeClient = nil
-                    guard !Task.isCancelled && !stopRequested else { break }
+                    guard isRunActive(runGeneration) else { break }
                     failureCount += 1
                     let delays: [TimeInterval] = [5, 15, 60]
                     let delay = delays[min(failureCount - 1, delays.count - 1)]
@@ -203,7 +235,7 @@ actor CodexUsageService {
                 }
             }
 
-            guard !Task.isCancelled && !stopRequested else { break }
+            guard isRunActive(runGeneration) else { break }
             await onUpdate(snapshot)
             do {
                 try await Task.sleep(nanoseconds: 2_000_000_000)
@@ -218,6 +250,7 @@ actor CodexUsageService {
 
     func stop() async {
         stopRequested = true
+        activeRunGeneration &+= 1
         if let epoch = activeCacheEpoch {
             CodexCacheCoordinator.shared.invalidate(epoch: epoch, for: cacheURL)
         }
@@ -225,8 +258,12 @@ actor CodexUsageService {
         activeClient = nil
     }
 
-    private func loadCachedSnapshot() -> CodexUsageSnapshot? {
-        guard let data = try? Data(contentsOf: cacheURL),
+    private func isRunActive(_ generation: Int) -> Bool {
+        !Task.isCancelled && !stopRequested && generation == activeRunGeneration
+    }
+
+    private func loadCachedSnapshot() async -> CodexUsageSnapshot? {
+        guard let data = await loadCacheData(cacheURL),
               let cache = try? JSONDecoder().decode(AccountCache.self, from: data) else { return nil }
         return CodexUsageSnapshot(
             account: cache.account,
@@ -238,8 +275,8 @@ actor CodexUsageService {
         )
     }
 
-    private func saveCache(_ snapshot: CodexUsageSnapshot, epoch: Int) async {
-        guard !Task.isCancelled && !stopRequested else { return }
+    private func saveCache(_ snapshot: CodexUsageSnapshot, epoch: Int, runGeneration: Int) async {
+        guard isRunActive(runGeneration) else { return }
         let cache = AccountCache(
             account: snapshot.account,
             rateLimits: snapshot.rateLimits,
@@ -263,27 +300,27 @@ actor CodexUsageService {
 private final class CodexCacheCoordinator: @unchecked Sendable {
     static let shared = CodexCacheCoordinator()
 
-    private let queue = DispatchQueue(label: "dev.danbao.glancepane.codex-cache", qos: .utility)
+    private let stateLock = NSLock()
+    private let ioQueue = DispatchQueue(label: "dev.danbao.glancepane.codex-cache", qos: .utility)
     private var epochsByPath: [String: Int] = [:]
 
-    func claimEpoch(for url: URL) async -> Int {
+    func claimEpochIfActive(for url: URL) -> Int? {
         let key = url.standardizedFileURL.path
-        return await withCheckedContinuation { continuation in
-            queue.async {
-                let next = (self.epochsByPath[key] ?? 0) &+ 1
-                self.epochsByPath[key] = next
-                continuation.resume(returning: next)
-            }
-        }
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard !Task.isCancelled else { return nil }
+        let next = (epochsByPath[key] ?? 0) &+ 1
+        epochsByPath[key] = next
+        return next
     }
 
     func invalidate(epoch: Int, for url: URL) {
         let key = url.standardizedFileURL.path
-        queue.async {
-            if self.epochsByPath[key] == epoch {
-                self.epochsByPath[key] = epoch &+ 1
-            }
+        stateLock.lock()
+        if epochsByPath[key] == epoch {
+            epochsByPath[key] = epoch &+ 1
         }
+        stateLock.unlock()
     }
 
     func write(
@@ -291,11 +328,11 @@ private final class CodexCacheCoordinator: @unchecked Sendable {
         to url: URL,
         epoch: Int
     ) async throws {
-        guard !Task.isCancelled else { return }
         let key = url.standardizedFileURL.path
+        guard !Task.isCancelled, isCurrent(epoch: epoch, forKey: key) else { return }
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            queue.async {
-                guard self.epochsByPath[key] == epoch else {
+            ioQueue.async {
+                guard self.isCurrent(epoch: epoch, forKey: key) else {
                     continuation.resume()
                     return
                 }
@@ -307,5 +344,11 @@ private final class CodexCacheCoordinator: @unchecked Sendable {
                 }
             }
         }
+    }
+
+    private func isCurrent(epoch: Int, forKey key: String) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return epochsByPath[key] == epoch
     }
 }
