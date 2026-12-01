@@ -22,6 +22,7 @@ struct GlancePaneTestRunner {
         tests.append(contentsOf: dashboardAndInteractionTestCases())
         tests.append(contentsOf: dashboardSnapshotTestCases())
         tests.append(contentsOf: dashboardCompositionTestCases())
+        tests.append(contentsOf: burnInProtectionStateTestCases())
         tests.append(contentsOf: systemMetricsTestCases())
         tests.append(contentsOf: networkTestCases())
         tests.append(contentsOf: networkRoutingMessageTestCases())
