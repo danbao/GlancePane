@@ -1,4 +1,5 @@
 import Foundation
+import OSLog
 import ServiceManagement
 
 enum LoginItemStatus: Equatable {
@@ -77,10 +78,17 @@ protocol LoginItemManaging: AnyObject {
     func prepareForLaunch() async throws
     func setEnabled(_ enabled: Bool) throws
     func openSystemSettings()
+    func preserveAutomaticLaunchBeforeTermination()
+}
+
+extension LoginItemManaging {
+    func preserveAutomaticLaunchBeforeTermination() {}
 }
 
 @MainActor
 final class LoginItemService: LoginItemManaging {
+    private static let logger = Logger(subsystem: "dev.danbao.glancepane", category: "LoginItemService")
+
     nonisolated static let watchdogPlistName = "dev.danbao.glancepane.watchdog.plist"
     nonisolated static let registrationVersionFileName = "watchdog-registration-version"
     nonisolated static let refreshPendingFileName = "watchdog-registration-refresh-pending"
@@ -94,6 +102,7 @@ final class LoginItemService: LoginItemManaging {
     private let retrySleep: @MainActor (UInt64) async throws -> Void
     private var operationGeneration = 0
     private var latestExplicitEnabled: Bool?
+    private var inFlightWatchdogUnregisterCount = 0
 
     init(
         watchdogService: AppServiceControlling = SMAppService.agent(plistName: watchdogPlistName),
@@ -135,7 +144,7 @@ final class LoginItemService: LoginItemManaging {
         var registeredCurrentBuild = false
 
         if legacyEnabled && !watchdogIsRegistered {
-            try registerCurrentBuild()
+            try await ensureCurrentBuildRegisteredWithRetry()
             registeredCurrentBuild = true
         }
         if !registeredCurrentBuild {
@@ -145,6 +154,21 @@ final class LoginItemService: LoginItemManaging {
         if watchdogService.appServiceStatus == .enabled,
            legacyMainAppService.appServiceStatus == .enabled {
             try legacyMainAppService.unregisterService()
+        }
+    }
+
+    func preserveAutomaticLaunchBeforeTermination() {
+        guard latestExplicitEnabled != false else { return }
+        let needsFallback = inFlightWatchdogUnregisterCount > 0
+            || (refreshPendingBuild != nil && !watchdogIsRegistered)
+        guard needsFallback else { return }
+        guard legacyMainAppService.appServiceStatus != .enabled else { return }
+        do {
+            try legacyMainAppService.registerService()
+        } catch {
+            Self.logger.error(
+                "Could not register fallback login item before termination: \(error.localizedDescription, privacy: .private)"
+            )
         }
     }
 
@@ -223,7 +247,9 @@ final class LoginItemService: LoginItemManaging {
         }
         let refreshGeneration = operationGeneration
         try SecureFileStore.write(Data(currentBuildIdentifier.utf8), to: refreshPendingURL)
+        inFlightWatchdogUnregisterCount += 1
         do {
+            defer { inFlightWatchdogUnregisterCount -= 1 }
             try await watchdogService.unregisterServiceAndWait()
         } catch is CancellationError {
             return
@@ -387,6 +413,7 @@ final class LoginItemLaunchCoordinator {
     /// termination is deferred until login-item preparation finishes (or times out).
     func shouldTerminateImmediately(reply: @escaping @MainActor (Bool) -> Void) -> Bool {
         guard preparationTask != nil else {
+            service.preserveAutomaticLaunchBeforeTermination()
             return true
         }
         if pendingTerminationReply == nil {
@@ -397,6 +424,7 @@ final class LoginItemLaunchCoordinator {
                 guard let self else { return }
                 try? await self.sleep(self.terminationTimeoutNanoseconds)
                 guard !Task.isCancelled else { return }
+                self.service.preserveAutomaticLaunchBeforeTermination()
                 self.preparationTask?.cancel()
                 self.finishPendingTerminationIfNeeded()
             }
@@ -407,6 +435,9 @@ final class LoginItemLaunchCoordinator {
     func cancelAll() {
         terminationWaitTask?.cancel()
         terminationWaitTask = nil
+        if preparationTask != nil {
+            service.preserveAutomaticLaunchBeforeTermination()
+        }
         preparationTask?.cancel()
         preparationTask = nil
         finishPendingTerminationIfNeeded()

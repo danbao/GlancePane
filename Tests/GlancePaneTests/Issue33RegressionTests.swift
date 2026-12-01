@@ -33,6 +33,15 @@ func issue33RegressionTestCases() -> [TestCase] {
         },
         TestCase("issue 33: Codex streaming framer is O(N) and session collector bounds reads") {
             try testCodexStreamingFramerAndSessionCollectorBounds()
+        },
+        TestCase("issue 33 follow-up: interface reset with nonzero traffic rebaselines without history spike") {
+            try testInterfaceResetWithNonzeroTrafficRebaselinesWithoutHistorySpike()
+        },
+        TestCase("issue 33 follow-up: slow upgrade quit preserves automatic launch across deadline and honors disable") {
+            try await testSlowUpgradeQuitPreservesAutomaticLaunchAndHonorsDisable()
+        },
+        TestCase("issue 33 follow-up: canceled Codex startup cannot block newer run from persisting cache") {
+            try await testCanceledCodexStartupCannotBlockNewerCacheWrite()
         }
     ]
 }
@@ -512,6 +521,588 @@ private func testCodexStreamingFramerAndSessionCollectorBounds() throws {
     try issue33Expect(collector.maxObservedBufferBytes <= lineBufferLimit + 1, "incremental line buffer exceeded \(lineBufferLimit + 1)")
 }
 
+private func testInterfaceResetWithNonzeroTrafficRebaselinesWithoutHistorySpike() throws {
+    let collector = NetworkCollector()
+    let historyStore = MetricHistoryStore()
+    let historyConfig = HistoryConfig.default
+    let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
+
+    func recordSample(_ speed: (down: Double, up: Double), at offset: TimeInterval) -> SystemHistory {
+        let timestamp = baseDate.addingTimeInterval(offset)
+        var snapshot = SystemSnapshot.empty
+        snapshot.capturedAt = timestamp
+        snapshot.metricStates[.network] = .active(at: timestamp)
+        snapshot.network.downBytesPerSecond = speed.down
+        snapshot.network.upBytesPerSecond = speed.up
+        return historyStore.record(snapshot: snapshot, config: historyConfig, at: timestamp)
+    }
+
+    // Exact follow-up #1 reproduction (uncorroborated synthetic counters):
+    // 3,200,000,000 -> 1,000 bytes two seconds later must rebaseline to 0 instead of ~547 MB/s.
+    let first = collector.sampleSpeed(
+        from: NetworkByteSample(
+            interface: "en0",
+            countersByInterface: ["en0": InterfaceByteCounters(received: 3_200_000_000, sent: 500_000)],
+            capturedAtUptime: 100.0
+        )
+    )
+    try issue33ExpectEqual(first.down, 0)
+    try issue33ExpectEqual(first.up, 0)
+    _ = recordSample(first, at: 0)
+
+    let afterResetTwoSeconds = collector.sampleSpeed(
+        from: NetworkByteSample(
+            interface: "en0",
+            countersByInterface: ["en0": InterfaceByteCounters(received: 1_000, sent: 200)],
+            capturedAtUptime: 102.0
+        )
+    )
+    try issue33ExpectEqual(afterResetTwoSeconds.down, 0)
+    try issue33ExpectEqual(afterResetTwoSeconds.up, 0)
+    _ = recordSample(afterResetTwoSeconds, at: 2)
+
+    // Same drop over a 1-second interval must also return 0 instead of ~1.09 GB/s.
+    try issue33ExpectEqual(NetworkCollector.byteDelta(current: 1_000, previous: 3_200_000_000, elapsed: 1.0), 0)
+    try issue33ExpectEqual(NetworkCollector.byteDelta(current: 1_000, previous: 3_200_000_000, elapsed: 2.0), 0)
+    try issue33ExpectEqual(NetworkCollector.byteDelta(current: 1_000, previous: 4_200_000_000, elapsed: 2.0), 0)
+
+    // Next sample after rebaseline measures normal traffic from 1,000 -> 5,000 over 2 seconds (2,000 B/s).
+    let afterRebaseline = collector.sampleSpeed(
+        from: NetworkByteSample(
+            interface: "en0",
+            countersByInterface: ["en0": InterfaceByteCounters(received: 5_000, sent: 1_200)],
+            capturedAtUptime: 104.0
+        )
+    )
+    try issue33ExpectEqual(afterRebaseline.down, 2_000)
+    try issue33ExpectEqual(afterRebaseline.up, 500)
+    let history = recordSample(afterRebaseline, at: 4)
+    let recordedDown = history.samples.compactMap(\.networkDownBytesPerSecond)
+    try issue33ExpectEqual(recordedDown, [0, 0, 2_000])
+
+    // Recreated same-named interface (new kernel sdl_index) rebaselines even with nonzero/higher traffic.
+    let recreatedCollector = NetworkCollector()
+    _ = recreatedCollector.sampleSpeed(
+        from: NetworkByteSample(
+            interface: "utun0",
+            countersByInterface: [
+                "utun0": InterfaceByteCounters(
+                    received: 3_200_000_000,
+                    sent: 100,
+                    interfaceIndex: 12,
+                    receivedPackets: 2_500_000,
+                    sentPackets: 10
+                )
+            ],
+            capturedAtUptime: 200.0
+        )
+    )
+    let recreated = recreatedCollector.sampleSpeed(
+        from: NetworkByteSample(
+            interface: "utun0",
+            countersByInterface: [
+                "utun0": InterfaceByteCounters(
+                    received: 1_000,
+                    sent: 9_000,
+                    interfaceIndex: 14,
+                    receivedPackets: 2,
+                    sentPackets: 20
+                )
+            ],
+            capturedAtUptime: 202.0
+        )
+    )
+    try issue33ExpectEqual(recreated.down, 0)
+    try issue33ExpectEqual(recreated.up, 0)
+
+    let afterRecreateIncrement = recreatedCollector.sampleSpeed(
+        from: NetworkByteSample(
+            interface: "utun0",
+            countersByInterface: [
+                "utun0": InterfaceByteCounters(
+                    received: 3_000,
+                    sent: 10_000,
+                    interfaceIndex: 14,
+                    receivedPackets: 5,
+                    sentPackets: 25
+                )
+            ],
+            capturedAtUptime: 203.0
+        )
+    )
+    try issue33ExpectEqual(afterRecreateIncrement.down, 2_000)
+    try issue33ExpectEqual(afterRecreateIncrement.up, 1_000)
+
+    // In-place reset near UInt32.max with packet counters dropping is caught and rebaselined.
+    let inPlaceCollector = NetworkCollector()
+    _ = inPlaceCollector.sampleSpeed(
+        from: NetworkByteSample(
+            interface: "en0",
+            countersByInterface: [
+                "en0": InterfaceByteCounters(
+                    received: 4_290_000_000,
+                    sent: 1_000_000,
+                    interfaceIndex: 6,
+                    receivedPackets: 3_000_000,
+                    sentPackets: 8_000
+                )
+            ],
+            capturedAtUptime: 300.0
+        )
+    )
+    let inPlaceReset = inPlaceCollector.sampleSpeed(
+        from: NetworkByteSample(
+            interface: "en0",
+            countersByInterface: [
+                "en0": InterfaceByteCounters(
+                    received: 1_000,
+                    sent: 500,
+                    interfaceIndex: 6,
+                    receivedPackets: 2,
+                    sentPackets: 1
+                )
+            ],
+            capturedAtUptime: 302.0
+        )
+    )
+    try issue33ExpectEqual(inPlaceReset.down, 0)
+    try issue33ExpectEqual(inPlaceReset.up, 0)
+
+    // Genuine 32-bit rollovers remain accurate (both packet-corroborated high-speed and uncorroborated).
+    try issue33ExpectEqual(
+        NetworkCollector.byteDelta(
+            current: 1_500,
+            previous: UInt32.max - 500,
+            elapsed: 1.0,
+            currentPackets: 10_002,
+            previousPackets: 10_000
+        ),
+        2_001
+    )
+    try issue33ExpectEqual(
+        NetworkCollector.byteDelta(
+            current: 1_000,
+            previous: 3_200_000_000,
+            elapsed: 2.0,
+            currentPackets: 2_950_000,
+            previousPackets: 2_200_000
+        ),
+        1_094_968_296
+    )
+    try issue33ExpectEqual(
+        NetworkCollector.byteDelta(
+            current: 50_000_000,
+            previous: UInt32.max - 50_000_000,
+            elapsed: 1.0
+        ),
+        100_000_001
+    )
+
+    // Live macOS sampling remains healthy with the additional AF_LINK metadata extraction.
+    _ = collector.sample()
+}
+
+@MainActor
+private func testSlowUpgradeQuitPreservesAutomaticLaunchAndHonorsDisable() async throws {
+    // Subcase A: Delayed unregistration completes AFTER the 5-second termination deadline.
+    do {
+        let dir = try makeIssue33TempDirectory("followup-quit-after-deadline")
+        let versionURL = dir.appendingPathComponent("watchdog-registration-version")
+        let pendingURL = dir.appendingPathComponent("watchdog-registration-refresh-pending")
+        try SecureFileStore.write(Data("0.4.2+10".utf8), to: versionURL)
+
+        let watchdog = Issue33MockAppService(status: .enabled, suspendUnregisterAndWait: true)
+        let legacy = Issue33MockAppService(status: .notRegistered)
+        let service = LoginItemService(
+            watchdogService: watchdog,
+            legacyMainAppService: legacy,
+            registrationVersionURL: versionURL,
+            refreshPendingURL: pendingURL,
+            currentBuildIdentifier: "0.4.6+15",
+            registrationRetryDelaysNanoseconds: [0],
+            retrySleep: { _ in }
+        )
+
+        var timeoutContinuation: CheckedContinuation<Void, Error>?
+        let coordinator = LoginItemLaunchCoordinator(
+            service: service,
+            terminationTimeoutNanoseconds: 5_000_000_000,
+            sleep: { _ in
+                try await withCheckedThrowingContinuation { continuation in
+                    timeoutContinuation = continuation
+                }
+            }
+        )
+
+        coordinator.startPreparation(onError: { _ in }, onStatusUpdate: { _ in })
+        try await issue33Eventually { watchdog.hasPendingUnregister }
+
+        // Quitting suppresses relaunch for the current login session while deferring termination.
+        let currentSessionPolicy = RelaunchPolicy(configDirectoryURL: dir, sessionIdentifier: 77)
+        try currentSessionPolicy.suppress()
+
+        var replies: [Bool] = []
+        let immediate = coordinator.shouldTerminateImmediately { replies.append($0) }
+        try issue33Expect(!immediate, "quit should defer while upgrade refresh is pending")
+        try await issue33Eventually { timeoutContinuation != nil }
+
+        // Expire the 5-second termination deadline before unregistration returns.
+        timeoutContinuation?.resume(returning: ())
+        timeoutContinuation = nil
+        try await issue33Eventually { replies.count == 1 }
+        try issue33ExpectEqual(replies, [true])
+        try issue33Expect(currentSessionPolicy.isSuppressed, "current login session must remain suppressed after quit")
+
+        // Delayed unregistration completes after the deadline.
+        watchdog.completePendingUnregister()
+        try await issue33Eventually { !coordinator.isPreparing }
+
+        try issue33ExpectEqual(watchdog.appServiceStatus, .notRegistered)
+        try issue33ExpectEqual(watchdog.registerCalls, 0)
+        try issue33ExpectEqual(legacy.appServiceStatus, .enabled)
+        try issue33ExpectEqual(legacy.registerCalls, 1)
+        try issue33ExpectEqual(try String(contentsOf: pendingURL, encoding: .utf8), "0.4.6+15")
+
+        // Next login session is not suppressed; automatic launch via legacyMainAppService restores watchdog.
+        let nextSessionPolicy = RelaunchPolicy(configDirectoryURL: dir, sessionIdentifier: 78)
+        try issue33Expect(!nextSessionPolicy.isSuppressed, "next login session must not be suppressed")
+        try await service.prepareForLaunch()
+
+        try issue33ExpectEqual(watchdog.appServiceStatus, .enabled)
+        try issue33ExpectEqual(watchdog.registerCalls, 1)
+        try issue33ExpectEqual(legacy.appServiceStatus, .notRegistered)
+        try issue33ExpectEqual(legacy.unregisterCalls, 1)
+        try issue33ExpectEqual(try String(contentsOf: versionURL, encoding: .utf8), "0.4.6+15")
+        try issue33Expect(!FileManager.default.fileExists(atPath: pendingURL.path), "pending marker must clear once watchdog is restored")
+    }
+
+    // Subcase B: Unregistration completes BEFORE the termination deadline (normal fast path).
+    do {
+        let dir = try makeIssue33TempDirectory("followup-quit-before-deadline")
+        let versionURL = dir.appendingPathComponent("watchdog-registration-version")
+        let pendingURL = dir.appendingPathComponent("watchdog-registration-refresh-pending")
+        try SecureFileStore.write(Data("0.4.2+10".utf8), to: versionURL)
+
+        let watchdog = Issue33MockAppService(status: .enabled, suspendUnregisterAndWait: true)
+        let legacy = Issue33MockAppService(status: .notRegistered)
+        let service = LoginItemService(
+            watchdogService: watchdog,
+            legacyMainAppService: legacy,
+            registrationVersionURL: versionURL,
+            refreshPendingURL: pendingURL,
+            currentBuildIdentifier: "0.4.6+15",
+            registrationRetryDelaysNanoseconds: [0],
+            retrySleep: { _ in }
+        )
+
+        let coordinator = LoginItemLaunchCoordinator(
+            service: service,
+            terminationTimeoutNanoseconds: 60_000_000_000
+        )
+        coordinator.startPreparation(onError: { _ in }, onStatusUpdate: { _ in })
+        try await issue33Eventually { watchdog.hasPendingUnregister }
+
+        var replies: [Bool] = []
+        let immediate = coordinator.shouldTerminateImmediately { replies.append($0) }
+        try issue33Expect(!immediate, "quit should wait for in-flight upgrade refresh")
+
+        watchdog.completePendingUnregister()
+        try await issue33Eventually { !coordinator.isPreparing && replies.count == 1 }
+
+        try issue33ExpectEqual(replies, [true])
+        try issue33ExpectEqual(watchdog.appServiceStatus, .enabled)
+        try issue33ExpectEqual(watchdog.registerCalls, 1)
+        try issue33ExpectEqual(legacy.appServiceStatus, .notRegistered)
+        try issue33ExpectEqual(legacy.registerCalls, 0)
+        try issue33Expect(!FileManager.default.fileExists(atPath: pendingURL.path), "fast completion must clear pending marker")
+    }
+
+    // Subcase C: Explicit user disable during slow upgrade must NOT install a fallback login item.
+    do {
+        let dir = try makeIssue33TempDirectory("followup-quit-explicit-disable")
+        let versionURL = dir.appendingPathComponent("watchdog-registration-version")
+        let pendingURL = dir.appendingPathComponent("watchdog-registration-refresh-pending")
+        try SecureFileStore.write(Data("0.4.2+10".utf8), to: versionURL)
+
+        let watchdog = Issue33MockAppService(status: .enabled, suspendUnregisterAndWait: true)
+        let legacy = Issue33MockAppService(status: .notRegistered)
+        let service = LoginItemService(
+            watchdogService: watchdog,
+            legacyMainAppService: legacy,
+            registrationVersionURL: versionURL,
+            refreshPendingURL: pendingURL,
+            currentBuildIdentifier: "0.4.6+15"
+        )
+
+        var timeoutContinuation: CheckedContinuation<Void, Error>?
+        let coordinator = LoginItemLaunchCoordinator(
+            service: service,
+            terminationTimeoutNanoseconds: 5_000_000_000,
+            sleep: { _ in
+                try await withCheckedThrowingContinuation { continuation in
+                    timeoutContinuation = continuation
+                }
+            }
+        )
+
+        coordinator.startPreparation(onError: { _ in }, onStatusUpdate: { _ in })
+        try await issue33Eventually { watchdog.hasPendingUnregister }
+
+        try service.setEnabled(false)
+
+        var replies: [Bool] = []
+        _ = coordinator.shouldTerminateImmediately { replies.append($0) }
+        try await issue33Eventually { timeoutContinuation != nil }
+
+        timeoutContinuation?.resume(returning: ())
+        timeoutContinuation = nil
+        try await issue33Eventually { replies.count == 1 }
+
+        watchdog.completePendingUnregister()
+        try await issue33Eventually { !coordinator.isPreparing }
+
+        try issue33ExpectEqual(replies, [true])
+        try issue33ExpectEqual(watchdog.appServiceStatus, .notRegistered)
+        try issue33ExpectEqual(watchdog.registerCalls, 0)
+        try issue33ExpectEqual(legacy.appServiceStatus, .notRegistered)
+        try issue33ExpectEqual(legacy.registerCalls, 0)
+        try issue33Expect(!FileManager.default.fileExists(atPath: pendingURL.path), "explicit disable must keep pending marker cleared")
+        try issue33Expect(!FileManager.default.fileExists(atPath: versionURL.path), "explicit disable must keep version marker cleared")
+    }
+
+    // Subcase D: Explicit disable then re-enable while old unregistration is still hung preserves fallback on timeout.
+    do {
+        let dir = try makeIssue33TempDirectory("followup-quit-reenable-timeout")
+        let versionURL = dir.appendingPathComponent("watchdog-registration-version")
+        let pendingURL = dir.appendingPathComponent("watchdog-registration-refresh-pending")
+        try SecureFileStore.write(Data("0.4.2+10".utf8), to: versionURL)
+
+        let watchdog = Issue33MockAppService(status: .enabled, suspendUnregisterAndWait: true)
+        let legacy = Issue33MockAppService(status: .notRegistered)
+        let service = LoginItemService(
+            watchdogService: watchdog,
+            legacyMainAppService: legacy,
+            registrationVersionURL: versionURL,
+            refreshPendingURL: pendingURL,
+            currentBuildIdentifier: "0.4.6+15",
+            registrationRetryDelaysNanoseconds: [0],
+            retrySleep: { _ in }
+        )
+
+        var timeoutContinuation: CheckedContinuation<Void, Error>?
+        let coordinator = LoginItemLaunchCoordinator(
+            service: service,
+            terminationTimeoutNanoseconds: 5_000_000_000,
+            sleep: { _ in
+                try await withCheckedThrowingContinuation { continuation in
+                    timeoutContinuation = continuation
+                }
+            }
+        )
+
+        coordinator.startPreparation(onError: { _ in }, onStatusUpdate: { _ in })
+        try await issue33Eventually { watchdog.hasPendingUnregister }
+
+        try service.setEnabled(false)
+        try service.setEnabled(true)
+
+        var replies: [Bool] = []
+        _ = coordinator.shouldTerminateImmediately { replies.append($0) }
+        try await issue33Eventually { timeoutContinuation != nil }
+
+        timeoutContinuation?.resume(returning: ())
+        timeoutContinuation = nil
+        try await issue33Eventually { replies.count == 1 }
+
+        // Old unregistration completes late and clears the newly registered watchdog.
+        watchdog.completePendingUnregister()
+        try await issue33Eventually { !coordinator.isPreparing }
+
+        try issue33ExpectEqual(watchdog.appServiceStatus, .notRegistered)
+        try issue33ExpectEqual(legacy.appServiceStatus, .enabled)
+
+        // Next launch automatically restores the watchdog and removes the temporary legacy fallback.
+        try await service.prepareForLaunch()
+        try issue33ExpectEqual(watchdog.appServiceStatus, .enabled)
+        try issue33ExpectEqual(legacy.appServiceStatus, .notRegistered)
+    }
+}
+
+private func testCanceledCodexStartupCannotBlockNewerCacheWrite() async throws {
+    func verifySchedule(label: String, releaseOldBeforeNewCompletes: Bool) async throws {
+        let dir = try makeIssue33TempDirectory("followup-codex-startup-\(label)")
+        let cacheURL = dir.appendingPathComponent("codex-usage-cache.json")
+        let fakeCLI = dir.appendingPathComponent("codex")
+        try Data("#!/bin/sh\n".utf8).write(to: fakeCLI)
+
+        let oldLoadStarted = Issue33AsyncFlag()
+        let oldLoadGate = Issue33AsyncGate()
+        let newLimitsStarted = Issue33AsyncFlag()
+        let newLimitsGate = Issue33AsyncGate()
+
+        let oldClient = Issue33MockCodexClient(
+            usage: CodexAccountUsage(
+                lifetimeTokens: 50,
+                peakDailyTokens: 50,
+                longestRunningTurnSeconds: 5,
+                currentStreakDays: 1,
+                longestStreakDays: 1,
+                dailyUsage: []
+            ),
+            limitsHandler: {
+                CodexRateLimits(
+                    planType: "old-plan",
+                    isUnlimited: false,
+                    hasCredits: false,
+                    creditBalance: nil,
+                    primary: nil,
+                    secondary: nil
+                )
+            }
+        )
+
+        let newClient = Issue33MockCodexClient(
+            usage: CodexAccountUsage(
+                lifetimeTokens: 200,
+                peakDailyTokens: 200,
+                longestRunningTurnSeconds: 15,
+                currentStreakDays: 3,
+                longestStreakDays: 3,
+                dailyUsage: []
+            ),
+            limitsHandler: {
+                await newLimitsStarted.mark()
+                await newLimitsGate.wait()
+                return CodexRateLimits(
+                    planType: "pro",
+                    isUnlimited: false,
+                    hasCredits: true,
+                    creditBalance: nil,
+                    primary: nil,
+                    secondary: nil
+                )
+            }
+        )
+
+        let oldService = CodexUsageService(
+            cacheURL: cacheURL,
+            makeClient: { _ in oldClient },
+            resolveExecutable: { _, _ in fakeCLI },
+            loadCacheData: { url in
+                await oldLoadStarted.mark()
+                await oldLoadGate.wait()
+                return try? Data(contentsOf: url)
+            }
+        )
+        let newService = CodexUsageService(
+            cacheURL: cacheURL,
+            makeClient: { _ in newClient },
+            resolveExecutable: { _, _ in fakeCLI }
+        )
+
+        var config = CodexAgentConfig.default
+        config.enabled = true
+        config.codexHomePath = dir.path
+        let runConfig = config
+
+        // 1. Start old run and hold it right after it begins loading its local cache.
+        let oldTask = Task {
+            await oldService.run(config: runConfig) { _ in }
+        }
+        try await issue33Eventually { await oldLoadStarted.value }
+
+        // 2. Cancel the old run and start a new one, holding the new run's final response.
+        oldTask.cancel()
+
+        let newUpdates = Issue33SnapshotBox()
+        let newTask = Task {
+            await newService.run(config: runConfig) { snapshot in
+                Task { await newUpdates.store(snapshot) }
+            }
+        }
+        try await issue33Eventually { await newLimitsStarted.value }
+
+        if releaseOldBeforeNewCompletes {
+            // 3. Stop/release the canceled old run BEFORE the new run completes.
+            await oldService.stop()
+            await oldLoadGate.open()
+            await oldTask.value
+
+            // 4. Complete the new run.
+            await newLimitsGate.open()
+        } else {
+            // Control schedule: complete the new run before releasing the canceled old run.
+            await newLimitsGate.open()
+            try await issue33Eventually {
+                let latest = await newUpdates.latest
+                return latest?.status == .live && latest?.account?.lifetimeTokens == 200
+            }
+            await oldService.stop()
+            await oldLoadGate.open()
+            await oldTask.value
+        }
+
+        try await issue33Eventually {
+            let latest = await newUpdates.latest
+            return latest?.status == .live
+                && latest?.account?.lifetimeTokens == 200
+                && latest?.rateLimits?.planType == "pro"
+        }
+
+        newTask.cancel()
+        await newService.stop()
+        await newTask.value
+
+        try issue33Expect(
+            FileManager.default.fileExists(atPath: cacheURL.path),
+            "cache file must be persisted for schedule \(label)"
+        )
+        let cachedData = try Data(contentsOf: cacheURL)
+        let json = try JSONSerialization.jsonObject(with: cachedData) as? [String: Any]
+        let account = json?["account"] as? [String: Any]
+        let rateLimits = json?["rateLimits"] as? [String: Any]
+        try issue33ExpectEqual((account?["lifetimeTokens"] as? NSNumber)?.int64Value, 200)
+        try issue33ExpectEqual(rateLimits?["planType"] as? String, "pro")
+
+        // Verify a later run with network/app-server unavailable reads the persisted cache.
+        let offlineClient = Issue33MockCodexClient(
+            usage: CodexAccountUsage(
+                lifetimeTokens: 0,
+                peakDailyTokens: 0,
+                longestRunningTurnSeconds: 0,
+                currentStreakDays: 0,
+                longestStreakDays: 0,
+                dailyUsage: []
+            ),
+            startHandler: { throw CodexAppServerError.notRunning },
+            limitsHandler: { throw CodexAppServerError.notRunning }
+        )
+        let offlineService = CodexUsageService(
+            cacheURL: cacheURL,
+            makeClient: { _ in offlineClient },
+            resolveExecutable: { _, _ in fakeCLI }
+        )
+        let offlineUpdates = Issue33SnapshotBox()
+        let offlineTask = Task {
+            await offlineService.run(config: runConfig) { snapshot in
+                Task { await offlineUpdates.store(snapshot) }
+            }
+        }
+        try await issue33Eventually {
+            let latest = await offlineUpdates.latest
+            return latest?.status == .cached
+                && latest?.account?.lifetimeTokens == 200
+                && latest?.rateLimits?.planType == "pro"
+        }
+        offlineTask.cancel()
+        await offlineService.stop()
+        await offlineTask.value
+    }
+
+    try await verifySchedule(label: "old-released-first", releaseOldBeforeNewCompletes: true)
+    try await verifySchedule(label: "new-completed-first", releaseOldBeforeNewCompletes: false)
+}
+
 private actor Issue33AsyncGate {
     private var isOpen = false
     private var waiters: [CheckedContinuation<Void, Never>] = []
@@ -536,6 +1127,13 @@ private actor Issue33AsyncGate {
 private actor Issue33AsyncFlag {
     private(set) var value = false
     func mark() { value = true }
+}
+
+private actor Issue33SnapshotBox {
+    private(set) var latest: CodexUsageSnapshot?
+    func store(_ snapshot: CodexUsageSnapshot) {
+        latest = snapshot
+    }
 }
 
 private actor Issue33RequestCounter {
@@ -567,19 +1165,67 @@ private actor Issue33MockMetricsSampler: SystemMetricsSampling {
     func handleSystemWake() async {}
 }
 
+@MainActor
+private final class Issue33MockAppService: AppServiceControlling {
+    var appServiceStatus: AppServiceStatus
+    var registerCalls = 0
+    var unregisterCalls = 0
+    private let suspendUnregisterAndWait: Bool
+    private var unregisterContinuation: CheckedContinuation<Void, Error>?
+
+    var hasPendingUnregister: Bool { unregisterContinuation != nil }
+
+    init(status: AppServiceStatus, suspendUnregisterAndWait: Bool = false) {
+        appServiceStatus = status
+        self.suspendUnregisterAndWait = suspendUnregisterAndWait
+    }
+
+    func registerService() throws {
+        registerCalls += 1
+        appServiceStatus = .enabled
+    }
+
+    func unregisterService() throws {
+        unregisterCalls += 1
+        appServiceStatus = .notRegistered
+    }
+
+    func unregisterServiceAndWait() async throws {
+        if suspendUnregisterAndWait {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                unregisterContinuation = continuation
+            }
+        }
+        appServiceStatus = .notRegistered
+    }
+
+    func completePendingUnregister(throwing error: Error? = nil) {
+        guard let continuation = unregisterContinuation else { return }
+        unregisterContinuation = nil
+        if let error {
+            continuation.resume(throwing: error)
+        } else {
+            continuation.resume(returning: ())
+        }
+    }
+}
+
 private final class Issue33MockCodexClient: CodexAccountFetching {
     private let usage: CodexAccountUsage
+    private let startHandler: () async throws -> Void
     private let limitsHandler: () async throws -> CodexRateLimits
 
     init(
         usage: CodexAccountUsage,
+        startHandler: @escaping () async throws -> Void = {},
         limitsHandler: @escaping () async throws -> CodexRateLimits
     ) {
         self.usage = usage
+        self.startHandler = startHandler
         self.limitsHandler = limitsHandler
     }
 
-    func start() async throws {}
+    func start() async throws { try await startHandler() }
     func fetchUsage() async throws -> CodexAccountUsage { usage }
     func fetchRateLimits() async throws -> CodexRateLimits { try await limitsHandler() }
     func stop() async {}
