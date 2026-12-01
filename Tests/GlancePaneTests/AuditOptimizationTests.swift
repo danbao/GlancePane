@@ -94,8 +94,60 @@ private func testProcessCPUPercentAppleSiliconTimebase() throws {
 }
 
 private func testNetworkByteDeltaRollover() throws {
-    try auditExpectEqual(NetworkCollector.byteDelta(current: 1_500, previous: 1_000), 500)
-    try auditExpectEqual(NetworkCollector.byteDelta(current: 250, previous: UInt32.max - 99), 350)
+    let base = NetworkCounterSample(
+        index: 6,
+        generation: 1,
+        rxBytes: 1_000,
+        txBytes: 200,
+        rxPackets: 10,
+        txPackets: 4,
+        uptime: 10.0
+    )
+    let next = NetworkCounterSample(
+        index: 6,
+        generation: 1,
+        rxBytes: 1_500,
+        txBytes: 350,
+        rxPackets: 12,
+        txPackets: 6,
+        uptime: 11.0
+    )
+    let ordinary = NetworkCollector.rates(from: base, to: next)
+    try auditExpectEqual(ordinary?.down, 500)
+    try auditExpectEqual(ordinary?.up, 150)
+
+    let before32BitBoundary = NetworkCounterSample(
+        index: 6,
+        generation: 1,
+        rxBytes: UInt64(UInt32.max) - 99,
+        txBytes: 1_000,
+        rxPackets: 1_000_000,
+        txPackets: 500,
+        uptime: 20.0
+    )
+    let after32BitBoundary = NetworkCounterSample(
+        index: 6,
+        generation: 1,
+        rxBytes: UInt64(UInt32.max) + 251,
+        txBytes: 1_200,
+        rxPackets: 1_000_002,
+        txPackets: 502,
+        uptime: 21.0
+    )
+    let crossing = NetworkCollector.rates(from: before32BitBoundary, to: after32BitBoundary)
+    try auditExpectEqual(crossing?.down, 350)
+    try auditExpectEqual(crossing?.up, 200)
+
+    let resetSample = NetworkCounterSample(
+        index: 6,
+        generation: 1,
+        rxBytes: 250,
+        txBytes: 1_200,
+        rxPackets: 1_000_005,
+        txPackets: 502,
+        uptime: 22.0
+    )
+    try auditExpect(NetworkCollector.rates(from: after32BitBoundary, to: resetSample) == nil, "backward 64-bit byte counter must return nil")
 }
 
 private func testWeatherWindDirectionBounds() throws {

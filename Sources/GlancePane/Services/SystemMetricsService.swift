@@ -47,6 +47,7 @@ final class SystemMetricsService: SystemMetricsSampling, @unchecked Sendable {
         await withCheckedContinuation { continuation in
             queue.async { [self] in
                 thermalCollector.resetConnection()
+                networkCollector.recordInterfaceLifecycleEvent()
                 lastRefresh[.thermals] = nil
                 continuation.resume()
             }

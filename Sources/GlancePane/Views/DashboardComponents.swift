@@ -253,13 +253,7 @@ struct HistorySparkline: View {
                 context.stroke(grid, with: .color(.white.opacity(0.045)), lineWidth: 1)
             }
 
-            let maximum: Double
-            if let fixedMaximum {
-                maximum = max(fixedMaximum, 0.000_001)
-            } else {
-                let dynamicMaximum = max(computedMaxValue, 0.000_001) * 1.12
-                maximum = max(dynamicMaximum, 0.000_001)
-            }
+            let maximum = resolvedMaximum
 
             switch source {
             case .values(let primary, let secondary):
@@ -292,6 +286,14 @@ struct HistorySparkline: View {
         case .samples(let samples, _, _):
             return samples.count
         }
+    }
+
+    var resolvedMaximum: Double {
+        if let fixedMaximum {
+            return max(fixedMaximum, 0.000_001)
+        }
+        let dynamicMaximum = max(computedMaxValue, 0.000_001) * 1.12
+        return max(dynamicMaximum, 0.000_001)
     }
 
     private var computedMaxValue: Double {
