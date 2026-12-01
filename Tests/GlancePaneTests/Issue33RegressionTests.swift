@@ -47,10 +47,35 @@ func issue33RegressionTestCases() -> [TestCase] {
         TestCase("issue 38: quit preserves fallback on early retry exhaustion and reports approval or errors") {
             try await testIssue38QuitPreservesFallbackOnEarlyRetryExhaustionAndReportsFailures()
         },
+        TestCase("an active fallback login item is shown as enabled and can be turned off") {
+            try await testCanDisableActiveFallbackLoginItem()
+        },
         TestCase("issue 39: same-index reset with growing packets and generation change stay out of history") {
             try testIssue39SameIndexResetAndGenerationInvalidationStayOutOfHistory()
         }
     ]
+}
+
+@MainActor
+private func testCanDisableActiveFallbackLoginItem() throws {
+    let directory = try makeIssue33TempDirectory("disable-active-fallback")
+    for watchdogStatus in [AppServiceStatus.notRegistered, .notFound, .requiresApproval] {
+        let watchdog = Issue33MockAppService(status: watchdogStatus)
+        let fallback = Issue33MockAppService(status: .enabled)
+        let service = LoginItemService(
+            watchdogService: watchdog,
+            legacyMainAppService: fallback,
+            configDirectoryURL: directory
+        )
+
+        let reportedStatus = service.status
+        try issue33ExpectEqual(reportedStatus, .enabled)
+
+        // The menu toggles the setting based on the reported status.
+        try service.setEnabled(!reportedStatus.isEnabled)
+        try issue33ExpectEqual(service.status, .disabled)
+        try issue33ExpectEqual(fallback.appServiceStatus, .notRegistered)
+    }
 }
 
 @MainActor

@@ -370,8 +370,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 onConfigChange: { [weak self] config in self?.applySettingsConfig(config) },
                 onLoginChange: { [weak self] enabled in
                     guard let self else { return }
+                    defer {
+                        self.settingsWindowController?.viewModel.updateLoginStatus(self.loginItemService.status)
+                    }
                     try self.loginItemService.setEnabled(enabled)
-                    self.settingsWindowController?.viewModel.updateLoginStatus(self.loginItemService.status)
                 },
                 onOpenLoginSettings: { [weak self] in self?.loginItemService.openSystemSettings() },
                 onOpenConfigFolder: { [weak self] in self?.openConfigFolder() },

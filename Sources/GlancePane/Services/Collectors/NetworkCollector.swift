@@ -210,6 +210,7 @@ final class NetworkCollector {
 
         guard let previousSample,
               previousSample.interface == current.interface,
+              previousSample.counterSource == current.counterSource,
               !current.countersByInterface.isEmpty
         else {
             return nil
@@ -282,7 +283,7 @@ final class NetworkCollector {
                 return nil
             }
             guard requiredLength > 0 else {
-                return [:]
+                return targetInterface == nil ? [:] : nil
             }
             let allocatedLength = requiredLength + 1_024
             buffer = [UInt8](repeating: 0, count: allocatedLength)
@@ -298,50 +299,62 @@ final class NetworkCollector {
 
         guard populatedLength > 0 else { return nil }
 
+        return buffer.withUnsafeBytes { raw in
+            decodeInterfaceCounters(
+                from: UnsafeRawBufferPointer(rebasing: raw[..<populatedLength]),
+                matching: targetInterface
+            )
+        }
+    }
+
+    func decodeInterfaceCounters(
+        from raw: UnsafeRawBufferPointer,
+        matching targetInterface: String?
+    ) -> [String: InterfaceByteCounters]? {
         var observedAll: [String: RawInterfaceCounters] = [:]
-        let minHeaderSize = MemoryLayout<if_msghdr>.size
         let info2HeaderSize = MemoryLayout<if_msghdr2>.size
+        // Routing message types all start with a UInt16 length, version, and type.
+        let commonHeaderSize = 4
+        var offset = 0
+        while offset < raw.count {
+            let remaining = raw.count - offset
+            guard remaining >= commonHeaderSize else { return nil }
 
-        buffer.withUnsafeBytes { raw in
-            var offset = 0
-            while offset + minHeaderSize <= populatedLength {
-                let header = raw.loadUnaligned(fromByteOffset: offset, as: if_msghdr.self)
-                let msgLen = Int(header.ifm_msglen)
-                guard msgLen >= minHeaderSize, offset + msgLen <= populatedLength else {
-                    break
-                }
-                defer { offset += msgLen }
+            let msgLen = Int(raw.loadUnaligned(fromByteOffset: offset, as: UInt16.self))
+            let version = raw[offset + 2]
+            let type = raw[offset + 3]
+            guard msgLen >= commonHeaderSize,
+                  msgLen <= remaining,
+                  version == UInt8(RTM_VERSION) else { return nil }
+            defer { offset += msgLen }
 
-                guard Int32(header.ifm_type) == RTM_IFINFO2, msgLen >= info2HeaderSize else {
-                    continue
-                }
+            guard type == UInt8(RTM_IFINFO2) else { continue }
+            guard msgLen >= info2HeaderSize else { return nil }
 
-                let message = raw.loadUnaligned(fromByteOffset: offset, as: if_msghdr2.self)
-                let flags = message.ifm_flags
-                guard (flags & IFF_UP) != 0, (flags & IFF_LOOPBACK) == 0 else {
-                    continue
-                }
+            let message = raw.loadUnaligned(fromByteOffset: offset, as: if_msghdr2.self)
+            let flags = message.ifm_flags
+            guard (flags & IFF_UP) != 0, (flags & IFF_LOOPBACK) == 0 else { continue }
 
-                guard let interfaceName = Self.interfaceName(
-                    fromMessageBuffer: raw,
-                    messageOffset: offset,
-                    messageLength: msgLen,
-                    message: message
-                ) else {
-                    continue
-                }
-
-                observedAll[interfaceName] = RawInterfaceCounters(
-                    index: message.ifm_index,
-                    isRunning: (flags & IFF_RUNNING) != 0,
-                    received: message.ifm_data.ifi_ibytes,
-                    sent: message.ifm_data.ifi_obytes,
-                    receivedPackets: message.ifm_data.ifi_ipackets,
-                    sentPackets: message.ifm_data.ifi_opackets
-                )
+            guard let interfaceName = Self.interfaceName(
+                fromMessageBuffer: raw,
+                messageOffset: offset,
+                messageLength: msgLen,
+                message: message
+            ) else {
+                continue
             }
+
+            observedAll[interfaceName] = RawInterfaceCounters(
+                index: message.ifm_index,
+                isRunning: (flags & IFF_RUNNING) != 0,
+                received: message.ifm_data.ifi_ibytes,
+                sent: message.ifm_data.ifi_obytes,
+                receivedPackets: message.ifm_data.ifi_ipackets,
+                sentPackets: message.ifm_data.ifi_opackets
+            )
         }
 
+        if let targetInterface, observedAll[targetInterface] == nil { return nil }
         return attachGenerations(from: observedAll, matching: targetInterface)
     }
 
@@ -455,7 +468,8 @@ final class NetworkCollector {
                 NetworkByteSample(
                     interface: interface,
                     countersByInterface: [:],
-                    capturedAtUptime: capturedAtUptime
+                    capturedAtUptime: capturedAtUptime,
+                    counterSource: .getIfAddrs
                 )
             )
         }
@@ -540,7 +554,8 @@ final class NetworkCollector {
             NetworkByteSample(
                 interface: interface,
                 countersByInterface: counters,
-                capturedAtUptime: capturedAtUptime
+                capturedAtUptime: capturedAtUptime,
+                counterSource: .getIfAddrs
             )
         )
     }
@@ -633,7 +648,25 @@ struct InterfaceByteCounters: Equatable {
 }
 
 struct NetworkByteSample: Equatable {
+    enum CounterSource: Equatable {
+        case routingTable
+        case getIfAddrs
+    }
+
     let interface: String?
     let countersByInterface: [String: InterfaceByteCounters]
     let capturedAtUptime: TimeInterval
+    let counterSource: CounterSource
+
+    init(
+        interface: String?,
+        countersByInterface: [String: InterfaceByteCounters],
+        capturedAtUptime: TimeInterval,
+        counterSource: CounterSource = .routingTable
+    ) {
+        self.interface = interface
+        self.countersByInterface = countersByInterface
+        self.capturedAtUptime = capturedAtUptime
+        self.counterSource = counterSource
+    }
 }

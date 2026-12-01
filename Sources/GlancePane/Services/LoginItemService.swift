@@ -155,7 +155,11 @@ final class LoginItemService: LoginItemManaging {
     }
 
     var status: LoginItemStatus {
-        switch watchdogService.appServiceStatus {
+        let watchdogStatus = watchdogService.appServiceStatus
+        if watchdogStatus != .enabled, legacyMainAppService.appServiceStatus == .enabled {
+            return .enabled
+        }
+        switch watchdogStatus {
         case .notRegistered: return .disabled
         case .enabled: return .enabled
         case .requiresApproval: return .requiresApproval
