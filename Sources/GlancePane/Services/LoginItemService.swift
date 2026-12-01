@@ -95,6 +95,7 @@ extension SMAppService: AppServiceControlling {
 @MainActor
 protocol LoginItemManaging: AnyObject {
     var status: LoginItemStatus { get }
+    var requiresWatchdogApproval: Bool { get }
     func prepareForLaunch() async throws
     func setEnabled(_ enabled: Bool) throws
     func openSystemSettings()
@@ -103,6 +104,10 @@ protocol LoginItemManaging: AnyObject {
 }
 
 extension LoginItemManaging {
+    var requiresWatchdogApproval: Bool {
+        status == .requiresApproval
+    }
+
     @discardableResult
     func preserveAutomaticLaunchBeforeTermination() -> AutomaticLaunchPreservationOutcome {
         .notNeeded
@@ -165,6 +170,10 @@ final class LoginItemService: LoginItemManaging {
         case .requiresApproval: return .requiresApproval
         case .notFound: return .unavailable
         }
+    }
+
+    var requiresWatchdogApproval: Bool {
+        watchdogService.appServiceStatus == .requiresApproval
     }
 
     func prepareForLaunch() async throws {
@@ -240,14 +249,14 @@ final class LoginItemService: LoginItemManaging {
             }
         } else {
             var firstError: Error?
-            if watchdogService.appServiceStatus != .notRegistered {
+            if watchdogIsRegistered {
                 do {
                     try watchdogService.unregisterService()
                 } catch {
                     firstError = firstError ?? error
                 }
             }
-            if legacyMainAppService.appServiceStatus != .notRegistered {
+            if legacyMainAppIsRegistered {
                 do {
                     try legacyMainAppService.unregisterService()
                 } catch {

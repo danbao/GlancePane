@@ -34,7 +34,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 Self.logger.error("Could not prepare login item: \(error.localizedDescription, privacy: .private)")
             },
             onStatusUpdate: { [weak self] status in
-                self?.settingsWindowController?.viewModel.updateLoginStatus(status)
+                guard let self else { return }
+                self.settingsWindowController?.viewModel.updateLoginStatus(
+                    status,
+                    requiresWatchdogApproval: self.loginItemService.requiresWatchdogApproval
+                )
             }
         )
         let model = DashboardModel(
@@ -117,7 +121,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         enabledPages: Set(DashboardPage.defaultOrder),
                         canMoveCurrentPageEarlier: false,
                         canMoveCurrentPageLater: false,
-                        loginStatus: .unavailable
+                        loginStatus: .unavailable,
+                        requiresWatchdogApproval: false
                     )
                 }
                 let model = self.dashboardModel
@@ -131,7 +136,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     enabledPages: model?.config.pages.enabled ?? Set(DashboardPage.defaultOrder),
                     canMoveCurrentPageEarlier: model?.canMoveCurrentPageEarlier ?? false,
                     canMoveCurrentPageLater: model?.canMoveCurrentPageLater ?? false,
-                    loginStatus: self.loginItemService.status
+                    loginStatus: self.loginItemService.status,
+                    requiresWatchdogApproval: self.loginItemService.requiresWatchdogApproval
                 )
             },
             actions: StatusBarController.Actions(
@@ -150,8 +156,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 onReloadConfig: { [weak self] in self?.reloadConfig() },
                 onOpenConfigFolder: { [weak self] in self?.openConfigFolder() },
                 onQuit: { [weak self] in self?.quit() },
-                onMenuOpened: { [weak self] status in
-                    self?.settingsWindowController?.viewModel.updateLoginStatus(status)
+                onMenuOpened: { [weak self] status, requiresWatchdogApproval in
+                    self?.settingsWindowController?.viewModel.updateLoginStatus(
+                        status,
+                        requiresWatchdogApproval: requiresWatchdogApproval
+                    )
                 }
             )
         )
@@ -367,11 +376,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 config: model.config,
                 displays: displayManager.displays(),
                 loginStatus: loginItemService.status,
+                requiresWatchdogApproval: loginItemService.requiresWatchdogApproval,
                 onConfigChange: { [weak self] config in self?.applySettingsConfig(config) },
                 onLoginChange: { [weak self] enabled in
                     guard let self else { return }
                     defer {
-                        self.settingsWindowController?.viewModel.updateLoginStatus(self.loginItemService.status)
+                        self.syncSettingsLoginStatus()
                     }
                     try self.loginItemService.setEnabled(enabled)
                 },
@@ -404,7 +414,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } catch {
             presentError(title: "Could Not Update Login Item", message: error.localizedDescription)
         }
-        settingsWindowController?.viewModel.updateLoginStatus(loginItemService.status)
+        syncSettingsLoginStatus()
+    }
+
+    private func syncSettingsLoginStatus() {
+        settingsWindowController?.viewModel.updateLoginStatus(
+            loginItemService.status,
+            requiresWatchdogApproval: loginItemService.requiresWatchdogApproval
+        )
     }
 
     private func openConfigFolder() {
@@ -440,6 +457,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             config: model.config,
             displays: displayManager.displays(),
             loginStatus: loginItemService.status,
+            requiresWatchdogApproval: loginItemService.requiresWatchdogApproval,
             preservePendingDrafts: preservePendingDrafts
         )
     }

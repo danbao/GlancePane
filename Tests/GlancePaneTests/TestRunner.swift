@@ -2846,6 +2846,7 @@ private func testLoginItemMigratesLegacyRegistration() async throws {
     try await approvalService.prepareForLaunch()
     try expectEqual(retainedLegacy.unregisterCalls, 0)
     try expectEqual(approvalService.status, .enabled)
+    try expectEqual(approvalService.requiresWatchdogApproval, true)
     try expectEqual(
         try String(contentsOf: directory.appendingPathComponent("approval-version"), encoding: .utf8),
         "0.4.0+11"

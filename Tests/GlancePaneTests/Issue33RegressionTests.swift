@@ -50,6 +50,9 @@ func issue33RegressionTestCases() -> [TestCase] {
         TestCase("an active fallback login item is shown as enabled and can be turned off") {
             try await testCanDisableActiveFallbackLoginItem()
         },
+        TestCase("pending watchdog approval stays visible in controls while fallback login is enabled") {
+            try await testPendingWatchdogApprovalExposedWhileFallbackIsEnabled()
+        },
         TestCase("issue 39: same-index reset with growing packets and generation change stay out of history") {
             try testIssue39SameIndexResetAndGenerationInvalidationStayOutOfHistory()
         }
@@ -59,8 +62,14 @@ func issue33RegressionTestCases() -> [TestCase] {
 @MainActor
 private func testCanDisableActiveFallbackLoginItem() throws {
     let directory = try makeIssue33TempDirectory("disable-active-fallback")
-    for watchdogStatus in [AppServiceStatus.notRegistered, .notFound, .requiresApproval] {
-        let watchdog = Issue33MockAppService(status: watchdogStatus)
+    let scenarios: [(watchdogStatus: AppServiceStatus, expectedWatchdogUnregisters: Int, expectedFinalStatus: LoginItemStatus, expectedWatchdogStatusAfterDisable: AppServiceStatus, expectedApprovalPending: Bool)] = [
+        (.notRegistered, 0, .disabled, .notRegistered, false),
+        (.notFound, 0, .unavailable, .notFound, false),
+        (.requiresApproval, 1, .disabled, .notRegistered, true)
+    ]
+
+    for scenario in scenarios {
+        let watchdog = Issue33MockAppService(status: scenario.watchdogStatus)
         let fallback = Issue33MockAppService(status: .enabled)
         let service = LoginItemService(
             watchdogService: watchdog,
@@ -70,12 +79,129 @@ private func testCanDisableActiveFallbackLoginItem() throws {
 
         let reportedStatus = service.status
         try issue33ExpectEqual(reportedStatus, .enabled)
+        try issue33ExpectEqual(service.requiresWatchdogApproval, scenario.expectedApprovalPending)
 
         // The menu toggles the setting based on the reported status.
         try service.setEnabled(!reportedStatus.isEnabled)
-        try issue33ExpectEqual(service.status, .disabled)
+        try issue33ExpectEqual(watchdog.unregisterCalls, scenario.expectedWatchdogUnregisters)
+        try issue33ExpectEqual(watchdog.appServiceStatus, scenario.expectedWatchdogStatusAfterDisable)
+        try issue33ExpectEqual(fallback.unregisterCalls, 1)
         try issue33ExpectEqual(fallback.appServiceStatus, .notRegistered)
+        try issue33ExpectEqual(service.status, scenario.expectedFinalStatus)
+        try issue33ExpectEqual(service.requiresWatchdogApproval, false)
     }
+}
+
+@MainActor
+private func testPendingWatchdogApprovalExposedWhileFallbackIsEnabled() throws {
+    let directory = try makeIssue33TempDirectory("pending-watchdog-approval-fallback")
+    let watchdog = Issue33MockAppService(status: .requiresApproval)
+    let fallback = Issue33MockAppService(status: .enabled)
+    let service = LoginItemService(
+        watchdogService: watchdog,
+        legacyMainAppService: fallback,
+        configDirectoryURL: directory
+    )
+
+    try issue33ExpectEqual(service.status, .enabled)
+    try issue33ExpectEqual(service.requiresWatchdogApproval, true)
+
+    let viewModel = SettingsViewModel(
+        config: .default,
+        displays: [],
+        loginStatus: service.status,
+        requiresWatchdogApproval: service.requiresWatchdogApproval,
+        onConfigChange: { _ in },
+        onLoginChange: { enabled in try service.setEnabled(enabled) },
+        onOpenLoginSettings: {},
+        onOpenConfigFolder: {},
+        onImportConfig: {},
+        onExportConfig: {},
+        onResetConfig: {}
+    )
+    try issue33ExpectEqual(viewModel.loginStatus, .enabled)
+    try issue33ExpectEqual(viewModel.requiresWatchdogApproval, true)
+    try issue33ExpectEqual(viewModel.showsLoginApprovalAction, true)
+    try issue33ExpectEqual(viewModel.loginStatusSummary, "On (Watchdog Approval Required)")
+    try issue33Expect(viewModel.loginApprovalNotice != nil, "settings should explain why watchdog approval is still needed")
+
+    _ = NSApplication.shared
+    let makeState: (LoginItemStatus, Bool) -> StatusBarController.MenuState = { status, requiresApproval in
+        StatusBarController.MenuState(
+            displayTitle: "Display: Test",
+            pageDisplayTitle: "Clock",
+            configPath: "/tmp/config.json",
+            clickNavigationEnabled: true,
+            autoPageRotation: true,
+            pageOrder: DashboardPage.defaultOrder,
+            enabledPages: Set(DashboardPage.defaultOrder),
+            canMoveCurrentPageEarlier: false,
+            canMoveCurrentPageLater: false,
+            loginStatus: status,
+            requiresWatchdogApproval: requiresApproval
+        )
+    }
+    let controller = StatusBarController(
+        stateProvider: { makeState(service.status, service.requiresWatchdogApproval) },
+        actions: StatusBarController.Actions(
+            onPreviousPage: {},
+            onNextPage: {},
+            onToggleAutoPageRotation: {},
+            onTogglePageVisibility: { _ in },
+            onMoveCurrentPageEarlier: {},
+            onMoveCurrentPageLater: {},
+            onResetPageOrder: {},
+            onToggleClickNavigation: {},
+            onRepositionWindow: {},
+            onShowSettings: {},
+            onToggleLaunchAtLogin: {},
+            onOpenLoginItemsSettings: {},
+            onReloadConfig: {},
+            onOpenConfigFolder: {},
+            onQuit: {},
+            onMenuOpened: { _, _ in }
+        )
+    )
+
+    let pendingMenu = NSMenu()
+    controller.rebuildMenu(pendingMenu, state: makeState(.enabled, true))
+    guard let pendingLoginItem = pendingMenu.items.first(where: { $0.title == "Launch at Login" }) else {
+        throw TestFailure(message: "menu should contain Launch at Login item", file: #fileID, line: #line)
+    }
+    try issue33ExpectEqual(pendingLoginItem.state, .on)
+    try issue33ExpectEqual(pendingLoginItem.isEnabled, true)
+    guard let pendingNoticeItem = pendingMenu.items.first(where: { $0.title == "Crash Relaunch Needs Approval" }) else {
+        throw TestFailure(message: "menu should surface pending watchdog approval notice while fallback is enabled", file: #fileID, line: #line)
+    }
+    try issue33ExpectEqual(pendingNoticeItem.isEnabled, false)
+    guard let openSettingsItem = pendingMenu.items.first(where: { $0.title == "Open Login Items Settings" }) else {
+        throw TestFailure(message: "menu should still expose Open Login Items Settings while watchdog awaits approval", file: #fileID, line: #line)
+    }
+    try issue33ExpectEqual(openSettingsItem.isEnabled, true)
+
+    let healthyMenu = NSMenu()
+    controller.rebuildMenu(healthyMenu, state: makeState(.enabled, false))
+    try issue33Expect(healthyMenu.items.first(where: { $0.title == "Crash Relaunch Needs Approval" }) == nil, "healthy enabled menu should not show approval notice")
+    try issue33Expect(healthyMenu.items.first(where: { $0.title == "Open Login Items Settings" }) == nil, "healthy enabled menu should not show Open Login Items Settings")
+
+    let approvalOnlyMenu = NSMenu()
+    controller.rebuildMenu(approvalOnlyMenu, state: makeState(.requiresApproval, true))
+    guard let approvalOnlyLoginItem = approvalOnlyMenu.items.first(where: { $0.title == "Launch at Login" }) else {
+        throw TestFailure(message: "approval-only menu should contain Launch at Login item", file: #fileID, line: #line)
+    }
+    try issue33ExpectEqual(approvalOnlyLoginItem.state, .mixed)
+    try issue33Expect(approvalOnlyMenu.items.first(where: { $0.title == "Crash Relaunch Needs Approval" }) == nil, "approval-only state should not duplicate fallback approval notice")
+    try issue33Expect(approvalOnlyMenu.items.first(where: { $0.title == "Open Login Items Settings" }) != nil, "approval-only state should expose Open Login Items Settings")
+
+    // Disabling Launch at Login clears both fallback and pending watchdog approval state in Settings.
+    viewModel.setLaunchAtLogin(false)
+    viewModel.updateLoginStatus(service.status, requiresWatchdogApproval: service.requiresWatchdogApproval)
+    try issue33ExpectEqual(viewModel.loginError, nil)
+    try issue33ExpectEqual(viewModel.loginStatus, .disabled)
+    try issue33ExpectEqual(viewModel.requiresWatchdogApproval, false)
+    try issue33ExpectEqual(viewModel.showsLoginApprovalAction, false)
+    try issue33ExpectEqual(viewModel.loginStatusSummary, "Off")
+    try issue33ExpectEqual(viewModel.loginApprovalNotice, nil)
 }
 
 @MainActor
@@ -1647,6 +1773,13 @@ private final class Issue33MockAppService: AppServiceControlling {
 
     func unregisterService() throws {
         unregisterCalls += 1
+        if appServiceStatus == .notFound {
+            throw NSError(
+                domain: "ServiceManagement",
+                code: 3,
+                userInfo: [NSLocalizedDescriptionKey: "Job not found"]
+            )
+        }
         appServiceStatus = .notRegistered
     }
 
