@@ -22,9 +22,9 @@ private func testProductionDashboardCompositionPages() async throws {
         let representation = try renderDashboardComposition(
             DashboardPresentationState(config: .default, page: page)
         )
-        try compositionExpect(representation.pixelsWide == 1280, "\(page) width must be 1280")
-        try compositionExpect(representation.pixelsHigh == 720, "\(page) height must be 720")
-        try compositionExpect(maxSampledLuminance(representation) > 0.03, "\(page) composition appears blank")
+        try expect(representation.pixelsWide == 1280, "\(page) width must be 1280")
+        try expect(representation.pixelsHigh == 720, "\(page) height must be 720")
+        try expect(maxSampledLuminance(representation) > 0.03, "\(page) composition appears blank")
     }
 }
 
@@ -35,28 +35,28 @@ private func testProductionDashboardCompositionOverlays() async throws {
 
     state.dimOpacity = 0.6
     let dimmed = try renderDashboardComposition(state)
-    try compositionExpect(
+    try expect(
         averageSampledLuminance(dimmed) < averageSampledLuminance(base) * 0.65,
         "dim overlay must darken the production composition"
     )
 
     state.isResting = true
     let resting = try renderDashboardComposition(state)
-    try compositionExpect(maxSampledLuminance(resting) < 0.01, "rest overlay must cover the entire composition")
+    try expect(maxSampledLuminance(resting) < 0.01, "rest overlay must cover the entire composition")
 }
 
 @MainActor
 private func testProductionDashboardCompositionScaleAndOffset() async throws {
     var state = DashboardPresentationState(config: .default, page: .weather)
     let compact = try renderDashboardComposition(state, size: NSSize(width: 640, height: 360))
-    try compositionExpect(compact.pixelsWide == 640, "scaled composition width must match its container")
-    try compositionExpect(compact.pixelsHigh == 360, "scaled composition height must match its container")
-    try compositionExpect(maxSampledLuminance(compact) > 0.03, "scaled composition appears blank")
+    try expect(compact.pixelsWide == 640, "scaled composition width must match its container")
+    try expect(compact.pixelsHigh == 360, "scaled composition height must match its container")
+    try expect(maxSampledLuminance(compact) > 0.03, "scaled composition appears blank")
 
     let centered = try renderDashboardComposition(state)
     state.contentOffset = CGSize(width: 24, height: -24)
     let shifted = try renderDashboardComposition(state)
-    try compositionExpect(
+    try expect(
         sampledLuminanceDifference(centered, shifted) > 0.01,
         "pixel-shift offset must move the production page content"
     )
@@ -106,15 +106,4 @@ private func sampledLuminances(_ image: NSBitmapImageRep) -> [Double] {
         }
     }
     return values
-}
-
-private func compositionExpect(
-    _ condition: @autoclosure () -> Bool,
-    _ message: String,
-    file: String = #fileID,
-    line: Int = #line
-) throws {
-    if !condition() {
-        throw TestFailure(message: message, file: file, line: line)
-    }
 }
