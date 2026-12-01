@@ -358,22 +358,23 @@ func httpResponse(
 }
 
 func makeCachedWeather(provider: WeatherProvider = .openMeteo) -> WeatherSnapshot {
-    var snapshot = makeWeatherSnapshot()
-    snapshot.provider = provider
-    snapshot.locationName = ""
-    snapshot.locationID = nil
-    snapshot.longitude = 13.4
-    snapshot.latitude = 52.5
-    snapshot.updatedAt = Date(timeIntervalSince1970: 1_700_000_000)
-    return snapshot
+    let base = makeWeatherSnapshot()
+    return WeatherSnapshot(
+        provider: provider, locationName: "Configured Location", locationID: nil,
+        longitude: 13.4, latitude: 52.5, timeZoneIdentifier: "UTC",
+        current: base.current, hourly: base.hourly, daily: base.daily,
+        minutely: [], precipitationSummary: "No minute rain data", airQuality: base.airQuality,
+        attributionURL: nil, updatedAt: Date(timeIntervalSince1970: 1_000),
+        isCached: false, errorMessage: nil
+    )
 }
 
 func matchingWeatherConfig(_ snapshot: WeatherSnapshot) -> WeatherConfig {
     var config = WeatherConfig.default
     config.provider = snapshot.provider
-    config.location.name = snapshot.locationName
-    config.location.longitude = snapshot.longitude
-    config.location.latitude = snapshot.latitude
+    config.location = WeatherLocationConfig(
+        name: snapshot.locationName, longitude: snapshot.longitude, latitude: snapshot.latitude
+    )
     return config
 }
 
