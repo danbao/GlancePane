@@ -1462,7 +1462,9 @@ private func testIssue38QuitPreservesFallbackOnEarlyRetryExhaustionAndReportsFai
         try issue33ExpectEqual(replies, [true])
         try issue33ExpectEqual(legacy.registerCalls, 0)
         try issue33ExpectEqual(legacy.appServiceStatus, .notRegistered)
-        try issue33ExpectEqual(watchdog.appServiceStatus, .notRegistered)
+        try issue33ExpectEqual(watchdog.registerCalls, 1)
+        try issue33ExpectEqual(watchdog.unregisterCalls, 0)
+        try issue33ExpectEqual(watchdog.appServiceStatus, .notFound)
         try issue33ExpectEqual(coordinator.lastTerminationPreservationOutcome, .notNeeded)
     }
 }
