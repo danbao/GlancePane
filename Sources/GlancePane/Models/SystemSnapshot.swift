@@ -199,6 +199,7 @@ struct NetworkStats: Equatable {
     var isConnected: Bool
     var downBytesPerSecond: Double
     var upBytesPerSecond: Double
+    var hasRateSample: Bool = true
     var interfaceKind: String? = nil
     var wifiRSSI: Int? = nil
     var transmitRateMbps: Double? = nil
@@ -211,6 +212,7 @@ struct NetworkStats: Equatable {
         isConnected: false,
         downBytesPerSecond: 0,
         upBytesPerSecond: 0,
+        hasRateSample: false,
         interfaceKind: nil,
         wifiRSSI: nil,
         transmitRateMbps: nil,

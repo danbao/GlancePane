@@ -27,14 +27,34 @@ enum AppServiceStatus: Equatable {
     case notFound
 }
 
-enum LoginItemServiceError: LocalizedError {
+enum LoginItemServiceError: LocalizedError, Equatable {
     case watchdogRegistrationUnavailable
+    case fallbackRequiresApproval
+    case fallbackRegistrationUnavailable
+    case fallbackRegistrationFailed(String)
 
     var errorDescription: String? {
         switch self {
         case .watchdogRegistrationUnavailable:
             return "The watchdog login item registration is unavailable."
+        case .fallbackRequiresApproval:
+            return "Automatic launch could not be preserved because the fallback login item requires approval in System Settings."
+        case .fallbackRegistrationUnavailable:
+            return "Automatic launch could not be preserved because the fallback login item registration is unavailable."
+        case .fallbackRegistrationFailed(let reason):
+            return "Automatic launch could not be preserved before quitting: \(reason)"
         }
+    }
+}
+
+enum AutomaticLaunchPreservationOutcome: Equatable {
+    case notNeeded
+    case preserved
+    case requiresApproval
+    case failed(String)
+
+    var isEligibleForAutomaticLaunch: Bool {
+        self == .preserved
     }
 }
 
@@ -78,11 +98,15 @@ protocol LoginItemManaging: AnyObject {
     func prepareForLaunch() async throws
     func setEnabled(_ enabled: Bool) throws
     func openSystemSettings()
-    func preserveAutomaticLaunchBeforeTermination()
+    @discardableResult
+    func preserveAutomaticLaunchBeforeTermination() -> AutomaticLaunchPreservationOutcome
 }
 
 extension LoginItemManaging {
-    func preserveAutomaticLaunchBeforeTermination() {}
+    @discardableResult
+    func preserveAutomaticLaunchBeforeTermination() -> AutomaticLaunchPreservationOutcome {
+        .notNeeded
+    }
 }
 
 @MainActor
@@ -152,23 +176,50 @@ final class LoginItemService: LoginItemManaging {
         }
         guard !Task.isCancelled, latestExplicitEnabled != false else { return }
         if watchdogService.appServiceStatus == .enabled,
-           legacyMainAppService.appServiceStatus == .enabled {
+           legacyMainAppIsRegistered {
             try legacyMainAppService.unregisterService()
         }
     }
 
-    func preserveAutomaticLaunchBeforeTermination() {
-        guard latestExplicitEnabled != false else { return }
+    @discardableResult
+    func preserveAutomaticLaunchBeforeTermination() -> AutomaticLaunchPreservationOutcome {
+        guard latestExplicitEnabled != false else { return .notNeeded }
         let needsFallback = inFlightWatchdogUnregisterCount > 0
             || (refreshPendingBuild != nil && !watchdogIsRegistered)
-        guard needsFallback else { return }
-        guard legacyMainAppService.appServiceStatus != .enabled else { return }
+        guard needsFallback else { return .notNeeded }
+        switch legacyMainAppService.appServiceStatus {
+        case .enabled:
+            return .preserved
+        case .requiresApproval:
+            Self.logger.warning(
+                "Fallback login item requires user approval in System Settings; automatic launch is not yet enabled"
+            )
+            return .requiresApproval
+        case .notRegistered, .notFound:
+            break
+        }
         do {
             try legacyMainAppService.registerService()
         } catch {
             Self.logger.error(
-                "Could not register fallback login item before termination: \(error.localizedDescription, privacy: .private)"
+                "Could not preserve automatic launch before termination: \(error.localizedDescription, privacy: .private)"
             )
+            return .failed(error.localizedDescription)
+        }
+        switch legacyMainAppService.appServiceStatus {
+        case .enabled:
+            return .preserved
+        case .requiresApproval:
+            Self.logger.warning(
+                "Fallback login item requires user approval in System Settings; automatic launch is not yet enabled"
+            )
+            return .requiresApproval
+        case .notRegistered, .notFound:
+            let reason = LoginItemServiceError.fallbackRegistrationUnavailable.localizedDescription
+            Self.logger.error(
+                "Could not preserve automatic launch before termination: \(reason, privacy: .public)"
+            )
+            return .failed(reason)
         }
     }
 
@@ -180,7 +231,7 @@ final class LoginItemService: LoginItemManaging {
                 try registerCurrentBuild()
             }
             if watchdogService.appServiceStatus == .enabled,
-               legacyMainAppService.appServiceStatus == .enabled {
+               legacyMainAppIsRegistered {
                 try legacyMainAppService.unregisterService()
             }
         } else {
@@ -220,6 +271,15 @@ final class LoginItemService: LoginItemManaging {
 
     private var watchdogIsRegistered: Bool {
         switch watchdogService.appServiceStatus {
+        case .enabled, .requiresApproval:
+            return true
+        case .notRegistered, .notFound:
+            return false
+        }
+    }
+
+    private var legacyMainAppIsRegistered: Bool {
+        switch legacyMainAppService.appServiceStatus {
         case .enabled, .requiresApproval:
             return true
         case .notRegistered, .notFound:
@@ -369,6 +429,9 @@ final class LoginItemLaunchCoordinator {
     private var preparationTask: Task<Void, Never>?
     private var terminationWaitTask: Task<Void, Never>?
     private var pendingTerminationReply: (@MainActor (Bool) -> Void)?
+    private var preparationErrorHandler: (@MainActor (Error) -> Void)?
+    private var didCheckAutomaticLaunchForQuit = false
+    private(set) var lastTerminationPreservationOutcome: AutomaticLaunchPreservationOutcome = .notNeeded
 
     init(
         service: LoginItemManaging,
@@ -391,6 +454,9 @@ final class LoginItemLaunchCoordinator {
         onStatusUpdate: @escaping @MainActor (LoginItemStatus) -> Void
     ) {
         guard preparationTask == nil else { return }
+        didCheckAutomaticLaunchForQuit = false
+        lastTerminationPreservationOutcome = .notNeeded
+        preparationErrorHandler = onError
         preparationTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
@@ -413,7 +479,7 @@ final class LoginItemLaunchCoordinator {
     /// termination is deferred until login-item preparation finishes (or times out).
     func shouldTerminateImmediately(reply: @escaping @MainActor (Bool) -> Void) -> Bool {
         guard preparationTask != nil else {
-            service.preserveAutomaticLaunchBeforeTermination()
+            preserveAutomaticLaunchOnce()
             return true
         }
         if pendingTerminationReply == nil {
@@ -424,7 +490,6 @@ final class LoginItemLaunchCoordinator {
                 guard let self else { return }
                 try? await self.sleep(self.terminationTimeoutNanoseconds)
                 guard !Task.isCancelled else { return }
-                self.service.preserveAutomaticLaunchBeforeTermination()
                 self.preparationTask?.cancel()
                 self.finishPendingTerminationIfNeeded()
             }
@@ -436,11 +501,26 @@ final class LoginItemLaunchCoordinator {
         terminationWaitTask?.cancel()
         terminationWaitTask = nil
         if preparationTask != nil {
-            service.preserveAutomaticLaunchBeforeTermination()
+            preserveAutomaticLaunchOnce()
         }
         preparationTask?.cancel()
         preparationTask = nil
         finishPendingTerminationIfNeeded()
+    }
+
+    private func preserveAutomaticLaunchOnce() {
+        guard !didCheckAutomaticLaunchForQuit else { return }
+        didCheckAutomaticLaunchForQuit = true
+        let outcome = service.preserveAutomaticLaunchBeforeTermination()
+        lastTerminationPreservationOutcome = outcome
+        switch outcome {
+        case .notNeeded, .preserved:
+            break
+        case .requiresApproval:
+            preparationErrorHandler?(LoginItemServiceError.fallbackRequiresApproval)
+        case .failed(let reason):
+            preparationErrorHandler?(LoginItemServiceError.fallbackRegistrationFailed(reason))
+        }
     }
 
     private func finishPendingTerminationIfNeeded() {
@@ -448,6 +528,7 @@ final class LoginItemLaunchCoordinator {
         terminationWaitTask = nil
         guard let reply = pendingTerminationReply else { return }
         pendingTerminationReply = nil
+        preserveAutomaticLaunchOnce()
         reply(true)
     }
 }

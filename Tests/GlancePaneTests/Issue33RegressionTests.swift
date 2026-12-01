@@ -1,6 +1,7 @@
 import AppKit
 import Darwin
 import Foundation
+import SwiftUI
 
 func issue33RegressionTestCases() -> [TestCase] {
     [
@@ -42,6 +43,12 @@ func issue33RegressionTestCases() -> [TestCase] {
         },
         TestCase("issue 33 follow-up: canceled Codex startup cannot block newer run from persisting cache") {
             try await testCanceledCodexStartupCannotBlockNewerCacheWrite()
+        },
+        TestCase("issue 38: quit preserves fallback on early retry exhaustion and reports approval or errors") {
+            try await testIssue38QuitPreservesFallbackOnEarlyRetryExhaustionAndReportsFailures()
+        },
+        TestCase("issue 39: same-index reset with growing packets and generation change stay out of history") {
+            try testIssue39SameIndexResetAndGenerationInvalidationStayOutOfHistory()
         }
     ]
 }
@@ -305,48 +312,50 @@ private func testSettingsRefreshPreservesPendingDraftsAndExportCommitsDrafts() a
 private func testNetworkCollectorDistinguishesCounterResetFromWrap() throws {
     let collector = NetworkCollector()
 
-    // Sample 1: 50,000,000 received bytes at t = 100s.
+    // Sample 1: 50,000,000 received bytes at t = 100s establishes baseline (nil rate).
     let first = collector.sampleSpeed(
         from: NetworkByteSample(
             interface: "en0",
-            countersByInterface: ["en0": InterfaceByteCounters(received: 50_000_000, sent: 10_000_000)],
+            countersByInterface: ["en0": InterfaceByteCounters(received: 50_000_000, sent: 10_000_000, interfaceIndex: 6)],
             capturedAtUptime: 100.0
         )
     )
-    try issue33ExpectEqual(first.down, 0)
-    try issue33ExpectEqual(first.up, 0)
+    try issue33Expect(first == nil, "initial baseline sample should return nil rate")
 
-    // Sample 2: counter resets to 0 one second later (must NOT report ~4.24 GB/s).
+    // Sample 2: counter resets to 0 one second later (must return nil, NOT ~4.24 GB/s).
     let afterReset = collector.sampleSpeed(
         from: NetworkByteSample(
             interface: "en0",
-            countersByInterface: ["en0": InterfaceByteCounters(received: 0, sent: 0)],
+            countersByInterface: ["en0": InterfaceByteCounters(received: 0, sent: 0, interfaceIndex: 6)],
             capturedAtUptime: 101.0
         )
     )
-    try issue33ExpectEqual(afterReset.down, 0)
-    try issue33ExpectEqual(afterReset.up, 0)
+    try issue33Expect(afterReset == nil, "reset to zero must return nil and rebaseline")
 
-    // Sample 3 & 4: real 32-bit wrap across UInt32.max still reports exact delta.
+    // Sample 3 & 4: genuine 64-bit progression crossing UInt32.max reports exact delta.
     _ = collector.sampleSpeed(
         from: NetworkByteSample(
             interface: "en0",
-            countersByInterface: ["en0": InterfaceByteCounters(received: UInt32.max - 500, sent: 0)],
+            countersByInterface: ["en0": InterfaceByteCounters(received: UInt64(UInt32.max) - 500, sent: 0, interfaceIndex: 6)],
             capturedAtUptime: 102.0
         )
     )
-    let afterWrap = collector.sampleSpeed(
+    let afterBoundary = collector.sampleSpeed(
         from: NetworkByteSample(
             interface: "en0",
-            countersByInterface: ["en0": InterfaceByteCounters(received: 1_500, sent: 400)],
+            countersByInterface: ["en0": InterfaceByteCounters(received: UInt64(UInt32.max) + 1_501, sent: 400, interfaceIndex: 6)],
             capturedAtUptime: 103.0
         )
     )
-    try issue33ExpectEqual(afterWrap.down, 2_001)
-    try issue33ExpectEqual(afterWrap.up, 400)
+    try issue33ExpectEqual(afterBoundary?.down, 2_001)
+    try issue33ExpectEqual(afterBoundary?.up, 400)
 
-    // Reset to zero from a high counter far below UInt32.max also yields 0.
-    try issue33ExpectEqual(NetworkCollector.byteDelta(current: 0, previous: 3_500_000_000, elapsed: 1.0), 0)
+    // Reset to zero from a high counter also returns nil.
+    let resetFromHigh = NetworkCollector.rates(
+        from: NetworkCounterSample(index: 6, generation: 0, rxBytes: 3_500_000_000, txBytes: 0, rxPackets: 100, txPackets: 0, uptime: 10.0),
+        to: NetworkCounterSample(index: 6, generation: 0, rxBytes: 0, txBytes: 0, rxPackets: 0, txPackets: 0, uptime: 11.0)
+    )
+    try issue33Expect(resetFromHigh == nil, "reset from high counter to zero must return nil")
 }
 
 @MainActor
@@ -527,60 +536,53 @@ private func testInterfaceResetWithNonzeroTrafficRebaselinesWithoutHistorySpike(
     let historyConfig = HistoryConfig.default
     let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
 
-    func recordSample(_ speed: (down: Double, up: Double), at offset: TimeInterval) -> SystemHistory {
+    func recordSample(_ speed: (down: Double, up: Double)?, at offset: TimeInterval) -> SystemHistory {
         let timestamp = baseDate.addingTimeInterval(offset)
         var snapshot = SystemSnapshot.empty
         snapshot.capturedAt = timestamp
         snapshot.metricStates[.network] = .active(at: timestamp)
-        snapshot.network.downBytesPerSecond = speed.down
-        snapshot.network.upBytesPerSecond = speed.up
+        snapshot.network.downBytesPerSecond = speed?.down ?? 0
+        snapshot.network.upBytesPerSecond = speed?.up ?? 0
+        snapshot.network.hasRateSample = speed != nil
         return historyStore.record(snapshot: snapshot, config: historyConfig, at: timestamp)
     }
 
-    // Exact follow-up #1 reproduction (uncorroborated synthetic counters):
-    // 3,200,000,000 -> 1,000 bytes two seconds later must rebaseline to 0 instead of ~547 MB/s.
+    // Exact follow-up #1 reproduction:
+    // 3,200,000,000 -> 1,000 bytes two seconds later must return nil and rebaseline instead of ~547 MB/s.
     let first = collector.sampleSpeed(
         from: NetworkByteSample(
             interface: "en0",
-            countersByInterface: ["en0": InterfaceByteCounters(received: 3_200_000_000, sent: 500_000)],
+            countersByInterface: ["en0": InterfaceByteCounters(received: 3_200_000_000, sent: 500_000, interfaceIndex: 6)],
             capturedAtUptime: 100.0
         )
     )
-    try issue33ExpectEqual(first.down, 0)
-    try issue33ExpectEqual(first.up, 0)
+    try issue33Expect(first == nil, "first observation must establish baseline with nil rate")
     _ = recordSample(first, at: 0)
 
     let afterResetTwoSeconds = collector.sampleSpeed(
         from: NetworkByteSample(
             interface: "en0",
-            countersByInterface: ["en0": InterfaceByteCounters(received: 1_000, sent: 200)],
+            countersByInterface: ["en0": InterfaceByteCounters(received: 1_000, sent: 200, interfaceIndex: 6)],
             capturedAtUptime: 102.0
         )
     )
-    try issue33ExpectEqual(afterResetTwoSeconds.down, 0)
-    try issue33ExpectEqual(afterResetTwoSeconds.up, 0)
+    try issue33Expect(afterResetTwoSeconds == nil, "counter drop with fresh nonzero traffic must return nil")
     _ = recordSample(afterResetTwoSeconds, at: 2)
-
-    // Same drop over a 1-second interval must also return 0 instead of ~1.09 GB/s.
-    try issue33ExpectEqual(NetworkCollector.byteDelta(current: 1_000, previous: 3_200_000_000, elapsed: 1.0), 0)
-    try issue33ExpectEqual(NetworkCollector.byteDelta(current: 1_000, previous: 3_200_000_000, elapsed: 2.0), 0)
-    try issue33ExpectEqual(NetworkCollector.byteDelta(current: 1_000, previous: 4_200_000_000, elapsed: 2.0), 0)
 
     // Next sample after rebaseline measures normal traffic from 1,000 -> 5,000 over 2 seconds (2,000 B/s).
     let afterRebaseline = collector.sampleSpeed(
         from: NetworkByteSample(
             interface: "en0",
-            countersByInterface: ["en0": InterfaceByteCounters(received: 5_000, sent: 1_200)],
+            countersByInterface: ["en0": InterfaceByteCounters(received: 5_000, sent: 1_200, interfaceIndex: 6)],
             capturedAtUptime: 104.0
         )
     )
-    try issue33ExpectEqual(afterRebaseline.down, 2_000)
-    try issue33ExpectEqual(afterRebaseline.up, 500)
+    try issue33ExpectEqual(afterRebaseline?.down, 2_000)
+    try issue33ExpectEqual(afterRebaseline?.up, 500)
     let history = recordSample(afterRebaseline, at: 4)
-    let recordedDown = history.samples.compactMap(\.networkDownBytesPerSecond)
-    try issue33ExpectEqual(recordedDown, [0, 0, 2_000])
+    try issue33ExpectEqual(history.samples.map(\.networkDownBytesPerSecond), [nil, nil, 2_000])
 
-    // Recreated same-named interface (new kernel sdl_index) rebaselines even with nonzero/higher traffic.
+    // Recreated same-named interface (new kernel index) returns nil even with nonzero/higher traffic.
     let recreatedCollector = NetworkCollector()
     _ = recreatedCollector.sampleSpeed(
         from: NetworkByteSample(
@@ -612,8 +614,7 @@ private func testInterfaceResetWithNonzeroTrafficRebaselinesWithoutHistorySpike(
             capturedAtUptime: 202.0
         )
     )
-    try issue33ExpectEqual(recreated.down, 0)
-    try issue33ExpectEqual(recreated.up, 0)
+    try issue33Expect(recreated == nil, "recreated interface index must return nil and rebaseline")
 
     let afterRecreateIncrement = recreatedCollector.sampleSpeed(
         from: NetworkByteSample(
@@ -630,75 +631,11 @@ private func testInterfaceResetWithNonzeroTrafficRebaselinesWithoutHistorySpike(
             capturedAtUptime: 203.0
         )
     )
-    try issue33ExpectEqual(afterRecreateIncrement.down, 2_000)
-    try issue33ExpectEqual(afterRecreateIncrement.up, 1_000)
+    try issue33ExpectEqual(afterRecreateIncrement?.down, 2_000)
+    try issue33ExpectEqual(afterRecreateIncrement?.up, 1_000)
 
-    // In-place reset near UInt32.max with packet counters dropping is caught and rebaselined.
-    let inPlaceCollector = NetworkCollector()
-    _ = inPlaceCollector.sampleSpeed(
-        from: NetworkByteSample(
-            interface: "en0",
-            countersByInterface: [
-                "en0": InterfaceByteCounters(
-                    received: 4_290_000_000,
-                    sent: 1_000_000,
-                    interfaceIndex: 6,
-                    receivedPackets: 3_000_000,
-                    sentPackets: 8_000
-                )
-            ],
-            capturedAtUptime: 300.0
-        )
-    )
-    let inPlaceReset = inPlaceCollector.sampleSpeed(
-        from: NetworkByteSample(
-            interface: "en0",
-            countersByInterface: [
-                "en0": InterfaceByteCounters(
-                    received: 1_000,
-                    sent: 500,
-                    interfaceIndex: 6,
-                    receivedPackets: 2,
-                    sentPackets: 1
-                )
-            ],
-            capturedAtUptime: 302.0
-        )
-    )
-    try issue33ExpectEqual(inPlaceReset.down, 0)
-    try issue33ExpectEqual(inPlaceReset.up, 0)
-
-    // Genuine 32-bit rollovers remain accurate (both packet-corroborated high-speed and uncorroborated).
-    try issue33ExpectEqual(
-        NetworkCollector.byteDelta(
-            current: 1_500,
-            previous: UInt32.max - 500,
-            elapsed: 1.0,
-            currentPackets: 10_002,
-            previousPackets: 10_000
-        ),
-        2_001
-    )
-    try issue33ExpectEqual(
-        NetworkCollector.byteDelta(
-            current: 1_000,
-            previous: 3_200_000_000,
-            elapsed: 2.0,
-            currentPackets: 2_950_000,
-            previousPackets: 2_200_000
-        ),
-        1_094_968_296
-    )
-    try issue33ExpectEqual(
-        NetworkCollector.byteDelta(
-            current: 50_000_000,
-            previous: UInt32.max - 50_000_000,
-            elapsed: 1.0
-        ),
-        100_000_001
-    )
-
-    // Live macOS sampling remains healthy with the additional AF_LINK metadata extraction.
+    // Live macOS NET_RT_IFLIST2 sampling remains healthy.
+    try issue33Expect(collector.readInterfaceCountersViaSysctl(matching: nil) != nil, "NET_RT_IFLIST2 sysctl should succeed on macOS")
     _ = collector.sample()
 }
 
@@ -1103,6 +1040,492 @@ private func testCanceledCodexStartupCannotBlockNewerCacheWrite() async throws {
     try await verifySchedule(label: "new-completed-first", releaseOldBeforeNewCompletes: false)
 }
 
+@MainActor
+private func testIssue38QuitPreservesFallbackOnEarlyRetryExhaustionAndReportsFailures() async throws {
+    // Subcase 1: Watchdog registration retries exhaust BEFORE the 5-second termination deadline;
+    // fallback must become enabled before the exit reply, cleanup must not register it again,
+    // current-session Quit stays suppressed, and later watchdog recovery reconciles the fallback.
+    do {
+        let dir = try makeIssue33TempDirectory("issue38-early-retry-exhaustion")
+        let versionURL = dir.appendingPathComponent("watchdog-registration-version")
+        let pendingURL = dir.appendingPathComponent("watchdog-registration-refresh-pending")
+        try SecureFileStore.write(Data("0.4.2+10".utf8), to: versionURL)
+
+        let watchdog = Issue33MockAppService(
+            status: .enabled,
+            statusAfterRegister: .notFound
+        )
+        let legacy = Issue33MockAppService(status: .notRegistered)
+        var retryContinuation: CheckedContinuation<Void, Error>?
+        let service = LoginItemService(
+            watchdogService: watchdog,
+            legacyMainAppService: legacy,
+            registrationVersionURL: versionURL,
+            refreshPendingURL: pendingURL,
+            currentBuildIdentifier: "0.4.7+16",
+            registrationRetryDelaysNanoseconds: [250_000_000],
+            retrySleep: { _ in
+                try await withCheckedThrowingContinuation { continuation in
+                    retryContinuation = continuation
+                }
+            }
+        )
+
+        var timeoutArmed = false
+        var timeoutContinuation: CheckedContinuation<Void, Error>?
+        let coordinator = LoginItemLaunchCoordinator(
+            service: service,
+            terminationTimeoutNanoseconds: 5_000_000_000,
+            sleep: { _ in
+                timeoutArmed = true
+                try await withCheckedThrowingContinuation { continuation in
+                    timeoutContinuation = continuation
+                }
+            }
+        )
+
+        var recordedErrors: [Error] = []
+        coordinator.startPreparation(
+            onError: { recordedErrors.append($0) },
+            onStatusUpdate: { _ in }
+        )
+        try await issue33Eventually { retryContinuation != nil }
+        try issue33ExpectEqual(watchdog.registerCalls, 1)
+        try issue33ExpectEqual(legacy.registerCalls, 0)
+
+        let currentSessionPolicy = RelaunchPolicy(configDirectoryURL: dir, sessionIdentifier: 81)
+        try currentSessionPolicy.suppress()
+
+        var replies: [Bool] = []
+        var legacyStatusAtReply: AppServiceStatus?
+        var legacyRegisterCallsAtReply: Int?
+        let immediate = coordinator.shouldTerminateImmediately { shouldTerminate in
+            legacyStatusAtReply = legacy.appServiceStatus
+            legacyRegisterCallsAtReply = legacy.registerCalls
+            replies.append(shouldTerminate)
+        }
+        try issue33Expect(!immediate, "quit should defer during watchdog registration retry backoff")
+        try await issue33Eventually { timeoutArmed }
+
+        // Exhaust retries BEFORE the 5-second deadline fires.
+        retryContinuation?.resume(returning: ())
+        retryContinuation = nil
+        try await issue33Eventually { !coordinator.isPreparing && replies.count == 1 }
+
+        // Timeout was canceled without ever firing; fallback became enabled BEFORE the exit reply.
+        timeoutContinuation?.resume(throwing: CancellationError())
+        timeoutContinuation = nil
+        try issue33ExpectEqual(replies, [true])
+        try issue33ExpectEqual(watchdog.registerCalls, 2)
+        try issue33ExpectEqual(watchdog.appServiceStatus, .notFound)
+        try issue33ExpectEqual(legacyStatusAtReply, .enabled)
+        try issue33ExpectEqual(legacyRegisterCallsAtReply, 1)
+        try issue33ExpectEqual(coordinator.lastTerminationPreservationOutcome, .preserved)
+        try issue33Expect(coordinator.lastTerminationPreservationOutcome.isEligibleForAutomaticLaunch, "enabled fallback should be eligible for automatic launch")
+        try issue33Expect(currentSessionPolicy.isSuppressed, "explicit quit must remain suppressed for current session")
+        try issue33ExpectEqual(try String(contentsOf: pendingURL, encoding: .utf8), "0.4.7+16")
+
+        // Subsequent teardown cleanup must not attempt another fallback registration.
+        coordinator.cancelAll()
+        try issue33ExpectEqual(legacy.registerCalls, 1)
+
+        // Later launch where watchdog succeeds reconciles and unregisters the temporary fallback.
+        watchdog.statusAfterRegister = .enabled
+        try await service.prepareForLaunch()
+        try issue33ExpectEqual(watchdog.appServiceStatus, .enabled)
+        try issue33ExpectEqual(legacy.appServiceStatus, .notRegistered)
+        try issue33ExpectEqual(legacy.unregisterCalls, 1)
+        try issue33ExpectEqual(try String(contentsOf: versionURL, encoding: .utf8), "0.4.7+16")
+        try issue33Expect(!FileManager.default.fileExists(atPath: pendingURL.path), "pending marker must clear after watchdog recovery")
+        try issue33ExpectEqual(recordedErrors.count, 1)
+    }
+
+    // Subcase 2: OS places fallback login item into .requiresApproval; it is NOT eligible for
+    // automatic launch, the failure to preserve automatic launch is reported, and consent is not bypassed.
+    do {
+        let dir = try makeIssue33TempDirectory("issue38-fallback-requires-approval")
+        let versionURL = dir.appendingPathComponent("watchdog-registration-version")
+        let pendingURL = dir.appendingPathComponent("watchdog-registration-refresh-pending")
+        try SecureFileStore.write(Data("0.4.2+10".utf8), to: versionURL)
+
+        let watchdog = Issue33MockAppService(status: .enabled, statusAfterRegister: .notFound)
+        let legacy = Issue33MockAppService(status: .notRegistered, statusAfterRegister: .requiresApproval)
+        var retryContinuation: CheckedContinuation<Void, Error>?
+        let service = LoginItemService(
+            watchdogService: watchdog,
+            legacyMainAppService: legacy,
+            registrationVersionURL: versionURL,
+            refreshPendingURL: pendingURL,
+            currentBuildIdentifier: "0.4.7+16",
+            registrationRetryDelaysNanoseconds: [250_000_000],
+            retrySleep: { _ in
+                try await withCheckedThrowingContinuation { continuation in
+                    retryContinuation = continuation
+                }
+            }
+        )
+
+        let coordinator = LoginItemLaunchCoordinator(
+            service: service,
+            terminationTimeoutNanoseconds: 60_000_000_000
+        )
+
+        var recordedErrors: [Error] = []
+        coordinator.startPreparation(
+            onError: { recordedErrors.append($0) },
+            onStatusUpdate: { _ in }
+        )
+        try await issue33Eventually { retryContinuation != nil }
+
+        var replies: [Bool] = []
+        _ = coordinator.shouldTerminateImmediately { replies.append($0) }
+
+        retryContinuation?.resume(returning: ())
+        retryContinuation = nil
+        try await issue33Eventually { !coordinator.isPreparing && replies.count == 1 }
+
+        try issue33ExpectEqual(replies, [true])
+        try issue33ExpectEqual(legacy.registerCalls, 1)
+        try issue33ExpectEqual(legacy.appServiceStatus, .requiresApproval)
+        try issue33ExpectEqual(coordinator.lastTerminationPreservationOutcome, .requiresApproval)
+        try issue33Expect(!coordinator.lastTerminationPreservationOutcome.isEligibleForAutomaticLaunch, "requiresApproval must not be treated as eligible for automatic launch")
+        try issue33Expect(
+            recordedErrors.contains { ($0 as? LoginItemServiceError) == .fallbackRequiresApproval },
+            "requiresApproval fallback outcome must be reported via onError"
+        )
+
+        coordinator.cancelAll()
+        try issue33ExpectEqual(legacy.registerCalls, 1)
+
+        // Later successful watchdog registration cleans up the leftover requiresApproval fallback.
+        watchdog.statusAfterRegister = .enabled
+        try await service.prepareForLaunch()
+        try issue33ExpectEqual(watchdog.appServiceStatus, .enabled)
+        try issue33ExpectEqual(legacy.appServiceStatus, .notRegistered)
+        try issue33ExpectEqual(legacy.unregisterCalls, 1)
+    }
+
+    // Subcase 3: OS throws an error when registering fallback; Quit still completes, failure is
+    // reported via onError, and cleanup does not retry registration.
+    do {
+        let dir = try makeIssue33TempDirectory("issue38-fallback-register-error")
+        let versionURL = dir.appendingPathComponent("watchdog-registration-version")
+        let pendingURL = dir.appendingPathComponent("watchdog-registration-refresh-pending")
+        try SecureFileStore.write(Data("0.4.2+10".utf8), to: versionURL)
+
+        let osError = NSError(
+            domain: "GlancePaneTest",
+            code: 91,
+            userInfo: [NSLocalizedDescriptionKey: "BTM rejected registration"]
+        )
+        let watchdog = Issue33MockAppService(status: .enabled, statusAfterRegister: .notFound)
+        let legacy = Issue33MockAppService(status: .notRegistered, registerError: osError)
+        var retryContinuation: CheckedContinuation<Void, Error>?
+        let service = LoginItemService(
+            watchdogService: watchdog,
+            legacyMainAppService: legacy,
+            registrationVersionURL: versionURL,
+            refreshPendingURL: pendingURL,
+            currentBuildIdentifier: "0.4.7+16",
+            registrationRetryDelaysNanoseconds: [250_000_000],
+            retrySleep: { _ in
+                try await withCheckedThrowingContinuation { continuation in
+                    retryContinuation = continuation
+                }
+            }
+        )
+
+        let coordinator = LoginItemLaunchCoordinator(
+            service: service,
+            terminationTimeoutNanoseconds: 60_000_000_000
+        )
+
+        var recordedErrors: [Error] = []
+        coordinator.startPreparation(
+            onError: { recordedErrors.append($0) },
+            onStatusUpdate: { _ in }
+        )
+        try await issue33Eventually { retryContinuation != nil }
+
+        var replies: [Bool] = []
+        _ = coordinator.shouldTerminateImmediately { replies.append($0) }
+
+        retryContinuation?.resume(returning: ())
+        retryContinuation = nil
+        try await issue33Eventually { !coordinator.isPreparing && replies.count == 1 }
+
+        try issue33ExpectEqual(replies, [true])
+        try issue33ExpectEqual(legacy.registerCalls, 1)
+        try issue33ExpectEqual(legacy.appServiceStatus, .notRegistered)
+        try issue33ExpectEqual(coordinator.lastTerminationPreservationOutcome, .failed("BTM rejected registration"))
+        try issue33Expect(!coordinator.lastTerminationPreservationOutcome.isEligibleForAutomaticLaunch, "failed fallback must not be eligible for automatic launch")
+        try issue33Expect(
+            recordedErrors.contains { ($0 as? LoginItemServiceError) == .fallbackRegistrationFailed("BTM rejected registration") },
+            "fallback registration error must be reported via onError"
+        )
+
+        coordinator.cancelAll()
+        try issue33ExpectEqual(legacy.registerCalls, 1)
+    }
+
+    // Subcase 4: Explicit user disable during retry backoff keeps fallback disabled.
+    do {
+        let dir = try makeIssue33TempDirectory("issue38-explicit-disable-during-retry")
+        let versionURL = dir.appendingPathComponent("watchdog-registration-version")
+        let pendingURL = dir.appendingPathComponent("watchdog-registration-refresh-pending")
+        try SecureFileStore.write(Data("0.4.2+10".utf8), to: versionURL)
+
+        let watchdog = Issue33MockAppService(status: .enabled, statusAfterRegister: .notFound)
+        let legacy = Issue33MockAppService(status: .notRegistered)
+        var retryContinuation: CheckedContinuation<Void, Error>?
+        let service = LoginItemService(
+            watchdogService: watchdog,
+            legacyMainAppService: legacy,
+            registrationVersionURL: versionURL,
+            refreshPendingURL: pendingURL,
+            currentBuildIdentifier: "0.4.7+16",
+            registrationRetryDelaysNanoseconds: [250_000_000],
+            retrySleep: { _ in
+                try await withCheckedThrowingContinuation { continuation in
+                    retryContinuation = continuation
+                }
+            }
+        )
+
+        let coordinator = LoginItemLaunchCoordinator(
+            service: service,
+            terminationTimeoutNanoseconds: 60_000_000_000
+        )
+        coordinator.startPreparation(onError: { _ in }, onStatusUpdate: { _ in })
+        try await issue33Eventually { retryContinuation != nil }
+
+        try service.setEnabled(false)
+
+        var replies: [Bool] = []
+        _ = coordinator.shouldTerminateImmediately { replies.append($0) }
+
+        retryContinuation?.resume(returning: ())
+        retryContinuation = nil
+        try await issue33Eventually { !coordinator.isPreparing && replies.count == 1 }
+
+        try issue33ExpectEqual(replies, [true])
+        try issue33ExpectEqual(legacy.registerCalls, 0)
+        try issue33ExpectEqual(legacy.appServiceStatus, .notRegistered)
+        try issue33ExpectEqual(watchdog.appServiceStatus, .notRegistered)
+        try issue33ExpectEqual(coordinator.lastTerminationPreservationOutcome, .notNeeded)
+    }
+}
+
+private func testIssue39SameIndexResetAndGenerationInvalidationStayOutOfHistory() throws {
+    // 1. Exact Issue #39 reproduction: same index, rxBytes drops 3,200,000,000 -> 140,800,000
+    // while rxPackets overtakes 2,100,000 -> 2,200,000 over two seconds. Must return nil (no ~618 MB/s spike).
+    let beforeReset = NetworkCounterSample(
+        index: 6,
+        generation: 1,
+        rxBytes: 3_200_000_000,
+        txBytes: 500_000,
+        rxPackets: 2_100_000,
+        txPackets: 4_000,
+        uptime: 100.0
+    )
+    let afterSameIndexReset = NetworkCounterSample(
+        index: 6,
+        generation: 1,
+        rxBytes: 140_800_000,
+        txBytes: 500_000,
+        rxPackets: 2_200_000,
+        txPackets: 4_000,
+        uptime: 102.0
+    )
+    try issue33Expect(
+        NetworkCollector.rates(from: beforeReset, to: afterSameIndexReset) == nil,
+        "same-index reset must return nil even when rxPackets increased"
+    )
+
+    // 2. Changed generation with the same index must return nil even when ALL FOUR counters increased.
+    let afterGenerationBumpAllIncreased = NetworkCounterSample(
+        index: 6,
+        generation: 2,
+        rxBytes: 3_200_500_000,
+        txBytes: 600_000,
+        rxPackets: 2_250_000,
+        txPackets: 5_000,
+        uptime: 104.0
+    )
+    try issue33Expect(
+        NetworkCollector.rates(from: beforeReset, to: afterGenerationBumpAllIncreased) == nil,
+        "changed generation with same index must return nil even when all four counters increased"
+    )
+
+    // 3. Genuine 64-bit increase crossing 32-bit and signed 32-bit bounds:
+    // 3,200,000,000 -> 5,494,967,296 over 2 seconds reports 1,147,483,648 B/s (~9.18 Gbps).
+    let beforeBoundary = NetworkCounterSample(
+        index: 6,
+        generation: 1,
+        rxBytes: 3_200_000_000,
+        txBytes: 1_000,
+        rxPackets: 2_100_000,
+        txPackets: 10,
+        uptime: 200.0
+    )
+    let afterBoundary = NetworkCounterSample(
+        index: 6,
+        generation: 1,
+        rxBytes: 5_494_967_296,
+        txBytes: 1_000,
+        rxPackets: 3_700_000,
+        txPackets: 10,
+        uptime: 202.0
+    )
+    let boundaryRate = NetworkCollector.rates(from: beforeBoundary, to: afterBoundary)
+    try issue33ExpectEqual(boundaryRate?.down, 1_147_483_648.0)
+    try issue33ExpectEqual(boundaryRate?.up, 0.0)
+
+    // 4. End-to-end integration through NetworkCollector -> NetworkStats -> MetricHistoryStore -> HistorySparkline:
+    // verify missing/reset/generation-invalidated intervals stay nil in history and never scale chart around a false peak.
+    let collector = NetworkCollector()
+    let historyStore = MetricHistoryStore()
+    let historyConfig = HistoryConfig.default
+    let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
+
+    func feed(_ sample: NetworkByteSample, at offset: TimeInterval) -> (rate: (down: Double, up: Double)?, history: SystemHistory) {
+        let rate = collector.sampleSpeed(from: sample)
+        let timestamp = baseDate.addingTimeInterval(offset)
+        var snapshot = SystemSnapshot.empty
+        snapshot.capturedAt = timestamp
+        snapshot.metricStates[.network] = .active(at: timestamp)
+        snapshot.network.downBytesPerSecond = rate?.down ?? 0
+        snapshot.network.upBytesPerSecond = rate?.up ?? 0
+        snapshot.network.hasRateSample = rate != nil
+        let history = historyStore.record(snapshot: snapshot, config: historyConfig, at: timestamp)
+        return (rate, history)
+    }
+
+    let initialGen = collector.currentGeneration(for: "en0")
+
+    // t = 0: initial baseline (nil rate)
+    let step0 = feed(
+        NetworkByteSample(
+            interface: "en0",
+            countersByInterface: [
+                "en0": InterfaceByteCounters(
+                    received: 3_199_996_000,
+                    sent: 499_000,
+                    interfaceIndex: 6,
+                    generation: initialGen,
+                    receivedPackets: 2_099_990,
+                    sentPackets: 3_990
+                )
+            ],
+            capturedAtUptime: 100.0
+        ),
+        at: 0
+    )
+    try issue33Expect(step0.rate == nil, "baseline observation must return nil")
+
+    // t = 2: normal traffic (+4,000 B over 2s -> 2,000 B/s)
+    let step1 = feed(
+        NetworkByteSample(
+            interface: "en0",
+            countersByInterface: [
+                "en0": InterfaceByteCounters(
+                    received: 3_200_000_000,
+                    sent: 500_000,
+                    interfaceIndex: 6,
+                    generation: initialGen,
+                    receivedPackets: 2_100_000,
+                    sentPackets: 4_000
+                )
+            ],
+            capturedAtUptime: 102.0
+        ),
+        at: 2
+    )
+    try issue33ExpectEqual(step1.rate?.down, 2_000)
+    try issue33ExpectEqual(step1.rate?.up, 500)
+
+    // t = 4: same-index reset with growing packets (must return nil, NOT 617,883,648 B/s, and replace baseline)
+    let step2 = feed(
+        NetworkByteSample(
+            interface: "en0",
+            countersByInterface: [
+                "en0": InterfaceByteCounters(
+                    received: 140_800_000,
+                    sent: 500_000,
+                    interfaceIndex: 6,
+                    generation: initialGen,
+                    receivedPackets: 2_200_000,
+                    sentPackets: 4_000
+                )
+            ],
+            capturedAtUptime: 104.0
+        ),
+        at: 4
+    )
+    try issue33Expect(step2.rate == nil, "same-index reset with growing packets must return nil")
+
+    // t = 6: observed lifecycle event bumps generation; all four counters increase, yet interval must return nil
+    collector.recordInterfaceLifecycleEvent(for: "en0")
+    let bumpedGen = collector.currentGeneration(for: "en0")
+    try issue33Expect(bumpedGen != initialGen, "lifecycle event must advance collector generation")
+    let step3 = feed(
+        NetworkByteSample(
+            interface: "en0",
+            countersByInterface: [
+                "en0": InterfaceByteCounters(
+                    received: 140_900_000,
+                    sent: 510_000,
+                    interfaceIndex: 6,
+                    generation: bumpedGen,
+                    receivedPackets: 2_200_500,
+                    sentPackets: 4_100
+                )
+            ],
+            capturedAtUptime: 106.0
+        ),
+        at: 6
+    )
+    try issue33Expect(step3.rate == nil, "generation change with same index must return nil even when all counters grow")
+
+    // t = 8: normal traffic after rebaseline (+8,000 B over 2s -> 4,000 B/s)
+    let step4 = feed(
+        NetworkByteSample(
+            interface: "en0",
+            countersByInterface: [
+                "en0": InterfaceByteCounters(
+                    received: 140_908_000,
+                    sent: 512_000,
+                    interfaceIndex: 6,
+                    generation: bumpedGen,
+                    receivedPackets: 2_200_510,
+                    sentPackets: 4_105
+                )
+            ],
+            capturedAtUptime: 108.0
+        ),
+        at: 8
+    )
+    try issue33ExpectEqual(step4.rate?.down, 4_000)
+    try issue33ExpectEqual(step4.rate?.up, 1_000)
+
+    // Verify history omitted all invalid/reset intervals and HistorySparkline scales around 4,000 B/s (not 618 MB/s).
+    try issue33ExpectEqual(
+        step4.history.samples.map(\.networkDownBytesPerSecond),
+        [nil, 2_000, nil, nil, 4_000]
+    )
+    let sparkline = HistorySparkline(
+        samples: step4.history.samples,
+        primary: \.networkDownBytesPerSecond,
+        secondary: \.networkUpBytesPerSecond,
+        primaryColor: .blue,
+        secondaryColor: .red
+    )
+    try issue33Expect(
+        abs(sparkline.resolvedMaximum - (4_000.0 * 1.12)) < 0.001,
+        "sparkline must scale to true peak (4480 B/s), got \(sparkline.resolvedMaximum)"
+    )
+}
+
 private actor Issue33AsyncGate {
     private var isOpen = false
     private var waiters: [CheckedContinuation<Void, Never>] = []
@@ -1168,6 +1591,8 @@ private actor Issue33MockMetricsSampler: SystemMetricsSampling {
 @MainActor
 private final class Issue33MockAppService: AppServiceControlling {
     var appServiceStatus: AppServiceStatus
+    var statusAfterRegister: AppServiceStatus
+    var registerError: Error?
     var registerCalls = 0
     var unregisterCalls = 0
     private let suspendUnregisterAndWait: Bool
@@ -1175,14 +1600,24 @@ private final class Issue33MockAppService: AppServiceControlling {
 
     var hasPendingUnregister: Bool { unregisterContinuation != nil }
 
-    init(status: AppServiceStatus, suspendUnregisterAndWait: Bool = false) {
+    init(
+        status: AppServiceStatus,
+        statusAfterRegister: AppServiceStatus = .enabled,
+        registerError: Error? = nil,
+        suspendUnregisterAndWait: Bool = false
+    ) {
         appServiceStatus = status
+        self.statusAfterRegister = statusAfterRegister
+        self.registerError = registerError
         self.suspendUnregisterAndWait = suspendUnregisterAndWait
     }
 
     func registerService() throws {
         registerCalls += 1
-        appServiceStatus = .enabled
+        if let registerError {
+            throw registerError
+        }
+        appServiceStatus = statusAfterRegister
     }
 
     func unregisterService() throws {

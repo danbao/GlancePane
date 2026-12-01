@@ -5,6 +5,20 @@ import Network
 import SystemConfiguration
 
 final class NetworkCollector {
+    private struct ObservedInterfaceState: Equatable {
+        let index: UInt16
+        let isRunning: Bool
+    }
+
+    private struct RawInterfaceCounters {
+        let index: UInt16
+        let isRunning: Bool
+        let received: UInt64
+        let sent: UInt64
+        let receivedPackets: UInt64
+        let sentPackets: UInt64
+    }
+
     private var previousSample: NetworkByteSample?
     private let pathMonitor: NWPathMonitor
     private let pathQueue = DispatchQueue(label: "dev.danbao.glancepane.network-path")
@@ -18,6 +32,13 @@ final class NetworkCollector {
     private var pathIsSatisfied: Bool?
     private var pathInterfaceName: String?
     private var pathInterfaceKind: String?
+
+    private let lifecycleLock = NSLock()
+    private var globalGeneration: UInt64 = 0
+    private var interfaceGenerations: [String: UInt64] = [:]
+    private var lastObservedPathInterfaces: [String: Int] = [:]
+    private var lastObservedPathSatisfied: Bool?
+    private var lastObservedActiveInterfaces: [String: ObservedInterfaceState] = [:]
 
     init(pathMonitor: NWPathMonitor = NWPathMonitor()) {
         self.pathMonitor = pathMonitor
@@ -36,7 +57,7 @@ final class NetworkCollector {
         let primary = dynamicPrimaryInterface() ?? path.interfaceName
         let interfaceSample = sampleInterface(primary)
         let ip = interfaceSample.ipAddress
-        let bytes = sampleSpeed(from: interfaceSample.bytes)
+        let rates = sampleSpeed(from: interfaceSample.bytes)
         let wifi = wifiDetails(for: primary)
 
         return NetworkStats(
@@ -44,89 +65,82 @@ final class NetworkCollector {
             privateIPAddress: ip,
             ssid: wifi.ssid,
             isConnected: path.isSatisfied ?? (primary != nil && ip != nil),
-            downBytesPerSecond: bytes.down,
-            upBytesPerSecond: bytes.up,
+            downBytesPerSecond: rates?.down ?? 0,
+            upBytesPerSecond: rates?.up ?? 0,
+            hasRateSample: rates != nil,
             interfaceKind: path.interfaceKind ?? (wifi.isWiFi ? "WI-FI" : primary == nil ? nil : "ETHERNET"),
             wifiRSSI: wifi.rssi,
             transmitRateMbps: wifi.transmitRate
         )
     }
 
-    static func byteDelta(
-        current: UInt32,
-        previous: UInt32,
-        elapsed: TimeInterval = 1,
-        currentPackets: UInt32? = nil,
-        previousPackets: UInt32? = nil
-    ) -> UInt64 {
-        if current >= previous {
-            return UInt64(current - previous)
+    static func rates(
+        from previous: NetworkCounterSample?,
+        to current: NetworkCounterSample
+    ) -> (down: Double, up: Double)? {
+        guard let previous,
+              current.index == previous.index,
+              current.generation == previous.generation,
+              current.rxBytes >= previous.rxBytes,
+              current.txBytes >= previous.txBytes,
+              current.rxPackets >= previous.rxPackets,
+              current.txPackets >= previous.txPackets else {
+            return nil
         }
 
-        guard elapsed.isFinite, elapsed > 0 else { return 0 }
-        let wrapped = UInt64(current &- previous)
-        let headroom = UInt64(UInt32.max - previous) + 1
+        let seconds = current.uptime - previous.uptime
+        guard seconds.isFinite, seconds > 0 else { return nil }
 
-        if let currentPackets, let previousPackets {
-            let packetDelta: UInt64
-            if currentPackets >= previousPackets {
-                packetDelta = UInt64(currentPackets - previousPackets)
-            } else {
-                // Packet counter also dropped. Only treat as a simultaneous 32-bit packet wrap
-                // when previousPackets was plausibly close to UInt32.max for this interval.
-                let wrappedPackets = UInt64(currentPackets &- previousPackets)
-                let maxPlausiblePackets = UInt64(
-                    min(Double(Int32.max), max(1_000.0, 2_000_000.0 * elapsed))
-                )
-                guard wrappedPackets <= maxPlausiblePackets else {
-                    return 0
-                }
-                packetDelta = wrappedPackets
-            }
+        return (
+            Double(current.rxBytes - previous.rxBytes) / seconds,
+            Double(current.txBytes - previous.txBytes) / seconds
+        )
+    }
 
-            // A genuine byte rollover requires observed packets and a physically plausible
-            // upper bound per packet (64 KiB max LRO/jumbo segment + 1 KiB kernel alignment slack).
-            guard packetDelta > 0 else { return 0 }
-            let allowedBytesFromPackets: UInt64
-            let (scaled, mulOverflow) = packetDelta.multipliedReportingOverflow(by: 65_536)
-            if mulOverflow {
-                allowedBytesFromPackets = UInt64.max
-            } else {
-                let (withSlack, addOverflow) = scaled.addingReportingOverflow(1_024)
-                allowedBytesFromPackets = addOverflow ? UInt64.max : withSlack
-            }
-            guard wrapped <= allowedBytesFromPackets else {
-                return 0
-            }
-
-            let maxCorroboratedBytesPerSecond = 1_250_000_000.0 // 10 Gbps ceiling
-            let elapsedBudget = min(Double(Int32.max), maxCorroboratedBytesPerSecond * elapsed)
-            guard wrapped <= UInt64(max(0, elapsedBudget)) else {
-                return 0
-            }
-            return wrapped
+    func recordInterfaceLifecycleEvent(for interfaceName: String? = nil) {
+        lifecycleLock.lock()
+        if let interfaceName {
+            interfaceGenerations[interfaceName, default: 0] &+= 1
+        } else {
+            globalGeneration &+= 1
         }
+        lifecycleLock.unlock()
+    }
 
-        // Without packet-counter corroboration, apply conservative wrap bounds so an interface
-        // reset with fresh nonzero traffic (e.g. 3.2 GB -> 1 KB) cannot masquerade as a wrap.
-        let maxUncorroboratedBytesPerSecond = 125_000_000.0 // 1 Gbps ceiling
-        let maxUncorroboratedWindow = 256_000_000.0 // 256 MB ceiling across long gaps
-        let elapsedBudget = min(maxUncorroboratedWindow, maxUncorroboratedBytesPerSecond * elapsed)
-        guard wrapped <= UInt64(max(0, elapsedBudget)) else {
-            return 0
-        }
-        if headroom > 1_048_576 && UInt64(current) < headroom / 100 {
-            return 0
-        }
-        return wrapped
+    func currentGeneration(for interfaceName: String) -> UInt64 {
+        lifecycleLock.lock()
+        defer { lifecycleLock.unlock() }
+        return globalGeneration &+ interfaceGenerations[interfaceName, default: 0]
     }
 
     private func updatePath(_ path: NWPath) {
         let activeInterfaces = path.availableInterfaces.filter { path.usesInterfaceType($0.type) }
         let preferred = activeInterfaces.sorted { interfacePriority($0.type) < interfacePriority($1.type) }.first
+        let satisfied = path.status == .satisfied
+
+        var currentPathInterfaces: [String: Int] = [:]
+        for interface in path.availableInterfaces where currentPathInterfaces[interface.name] == nil {
+            currentPathInterfaces[interface.name] = interface.index
+        }
+
+        lifecycleLock.lock()
+        if let previousSatisfied = lastObservedPathSatisfied, previousSatisfied != satisfied {
+            globalGeneration &+= 1
+        }
+        if !lastObservedPathInterfaces.isEmpty {
+            for (name, previousIndex) in lastObservedPathInterfaces where currentPathInterfaces[name] != previousIndex {
+                interfaceGenerations[name, default: 0] &+= 1
+            }
+            for name in currentPathInterfaces.keys where lastObservedPathInterfaces[name] == nil {
+                interfaceGenerations[name, default: 0] &+= 1
+            }
+        }
+        lastObservedPathInterfaces = currentPathInterfaces
+        lastObservedPathSatisfied = satisfied
+        lifecycleLock.unlock()
 
         pathLock.lock()
-        pathIsSatisfied = path.status == .satisfied
+        pathIsSatisfied = satisfied
         pathInterfaceName = preferred?.name
         pathInterfaceKind = preferred.map { interfaceKind($0.type) }
         pathLock.unlock()
@@ -191,65 +205,249 @@ final class NetworkCollector {
         )
     }
 
-    func sampleSpeed(from current: NetworkByteSample) -> (down: Double, up: Double) {
+    func sampleSpeed(from current: NetworkByteSample) -> (down: Double, up: Double)? {
         defer { previousSample = current }
 
         guard let previousSample,
-              previousSample.interface == current.interface
+              previousSample.interface == current.interface,
+              !current.countersByInterface.isEmpty
         else {
-            return (0, 0)
+            return nil
         }
 
-        let elapsed = current.capturedAtUptime - previousSample.capturedAtUptime
-        guard elapsed > 0 else {
-            return (0, 0)
-        }
+        var downTotal = 0.0
+        var upTotal = 0.0
+        var matchedCount = 0
 
-        var downDelta: UInt64 = 0
-        var upDelta: UInt64 = 0
         for (name, counts) in current.countersByInterface {
-            guard let previousCounts = previousSample.countersByInterface[name] else { continue }
-            if let currentIndex = counts.interfaceIndex,
-               let previousIndex = previousCounts.interfaceIndex,
-               currentIndex != previousIndex {
+            guard let previousCounts = previousSample.countersByInterface[name] else {
                 continue
             }
-
-            var interfaceDownDelta = Self.byteDelta(
-                current: counts.received,
-                previous: previousCounts.received,
-                elapsed: elapsed,
-                currentPackets: counts.receivedPackets,
-                previousPackets: previousCounts.receivedPackets
+            let previousCounter = NetworkCounterSample(
+                index: previousCounts.interfaceIndex,
+                generation: previousCounts.generation,
+                rxBytes: previousCounts.received,
+                txBytes: previousCounts.sent,
+                rxPackets: previousCounts.receivedPackets,
+                txPackets: previousCounts.sentPackets,
+                uptime: previousSample.capturedAtUptime
             )
-            var interfaceUpDelta = Self.byteDelta(
-                current: counts.sent,
-                previous: previousCounts.sent,
-                elapsed: elapsed,
-                currentPackets: counts.sentPackets,
-                previousPackets: previousCounts.sentPackets
+            let currentCounter = NetworkCounterSample(
+                index: counts.interfaceIndex,
+                generation: counts.generation,
+                rxBytes: counts.received,
+                txBytes: counts.sent,
+                rxPackets: counts.receivedPackets,
+                txPackets: counts.sentPackets,
+                uptime: current.capturedAtUptime
             )
-
-            let downReset = counts.received < previousCounts.received && interfaceDownDelta == 0
-            let upReset = counts.sent < previousCounts.sent && interfaceUpDelta == 0
-            if downReset && counts.sent < previousCounts.sent {
-                interfaceUpDelta = 0
+            guard let rate = Self.rates(from: previousCounter, to: currentCounter) else {
+                return nil
             }
-            if upReset && counts.received < previousCounts.received {
-                interfaceDownDelta = 0
-            }
-
-            downDelta &+= interfaceDownDelta
-            upDelta &+= interfaceUpDelta
+            downTotal += rate.down
+            upTotal += rate.up
+            matchedCount += 1
         }
 
-        return (Double(downDelta) / elapsed, Double(upDelta) / elapsed)
+        guard matchedCount > 0 else {
+            return nil
+        }
+        return (downTotal, upTotal)
     }
 
     private func sampleInterface(_ interface: String?) -> (ipAddress: String?, bytes: NetworkByteSample) {
-        var addresses: UnsafeMutablePointer<ifaddrs>?
-        var counters: [String: InterfaceByteCounters] = [:]
         let capturedAtUptime = ProcessInfo.processInfo.systemUptime
+        if let counters = readInterfaceCountersViaSysctl(matching: interface) {
+            let ip = interface.flatMap { ipAddress(for: $0) }
+            return (
+                ip,
+                NetworkByteSample(
+                    interface: interface,
+                    countersByInterface: counters,
+                    capturedAtUptime: capturedAtUptime
+                )
+            )
+        }
+        return sampleInterfaceViaGetIfAddrs(interface, capturedAtUptime: capturedAtUptime)
+    }
+
+    func readInterfaceCountersViaSysctl(matching targetInterface: String?) -> [String: InterfaceByteCounters]? {
+        var mib: [Int32] = [CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST2, 0]
+        var buffer: [UInt8] = []
+        var populatedLength = 0
+
+        for _ in 0..<3 {
+            var requiredLength = 0
+            guard sysctl(&mib, u_int(mib.count), nil, &requiredLength, nil, 0) == 0 else {
+                return nil
+            }
+            guard requiredLength > 0 else {
+                return [:]
+            }
+            let allocatedLength = requiredLength + 1_024
+            buffer = [UInt8](repeating: 0, count: allocatedLength)
+            var actualLength = allocatedLength
+            if sysctl(&mib, u_int(mib.count), &buffer, &actualLength, nil, 0) == 0 {
+                populatedLength = min(actualLength, allocatedLength)
+                break
+            }
+            if errno != ENOMEM {
+                return nil
+            }
+        }
+
+        guard populatedLength > 0 else { return nil }
+
+        var observedAll: [String: RawInterfaceCounters] = [:]
+        let minHeaderSize = MemoryLayout<if_msghdr>.size
+        let info2HeaderSize = MemoryLayout<if_msghdr2>.size
+
+        buffer.withUnsafeBytes { raw in
+            var offset = 0
+            while offset + minHeaderSize <= populatedLength {
+                let header = raw.loadUnaligned(fromByteOffset: offset, as: if_msghdr.self)
+                let msgLen = Int(header.ifm_msglen)
+                guard msgLen >= minHeaderSize, offset + msgLen <= populatedLength else {
+                    break
+                }
+                defer { offset += msgLen }
+
+                guard Int32(header.ifm_type) == RTM_IFINFO2, msgLen >= info2HeaderSize else {
+                    continue
+                }
+
+                let message = raw.loadUnaligned(fromByteOffset: offset, as: if_msghdr2.self)
+                let flags = message.ifm_flags
+                guard (flags & IFF_UP) != 0, (flags & IFF_LOOPBACK) == 0 else {
+                    continue
+                }
+
+                guard let interfaceName = Self.interfaceName(
+                    fromMessageBuffer: raw,
+                    messageOffset: offset,
+                    messageLength: msgLen,
+                    message: message
+                ) else {
+                    continue
+                }
+
+                observedAll[interfaceName] = RawInterfaceCounters(
+                    index: message.ifm_index,
+                    isRunning: (flags & IFF_RUNNING) != 0,
+                    received: message.ifm_data.ifi_ibytes,
+                    sent: message.ifm_data.ifi_obytes,
+                    receivedPackets: message.ifm_data.ifi_ipackets,
+                    sentPackets: message.ifm_data.ifi_opackets
+                )
+            }
+        }
+
+        return attachGenerations(from: observedAll, matching: targetInterface)
+    }
+
+    private func attachGenerations(
+        from observedAll: [String: RawInterfaceCounters],
+        matching targetInterface: String?
+    ) -> [String: InterfaceByteCounters] {
+        var generationsByName: [String: UInt64] = [:]
+        let currentStates = observedAll.mapValues {
+            ObservedInterfaceState(index: $0.index, isRunning: $0.isRunning)
+        }
+
+        lifecycleLock.lock()
+        if !lastObservedActiveInterfaces.isEmpty {
+            for (name, previousState) in lastObservedActiveInterfaces where currentStates[name] != previousState {
+                interfaceGenerations[name, default: 0] &+= 1
+            }
+            for name in currentStates.keys where lastObservedActiveInterfaces[name] == nil {
+                interfaceGenerations[name, default: 0] &+= 1
+            }
+        }
+        lastObservedActiveInterfaces = currentStates
+        for name in observedAll.keys {
+            generationsByName[name] = globalGeneration &+ interfaceGenerations[name, default: 0]
+        }
+        lifecycleLock.unlock()
+
+        var counters: [String: InterfaceByteCounters] = [:]
+        for (name, raw) in observedAll {
+            if let targetInterface, name != targetInterface {
+                continue
+            }
+            counters[name] = InterfaceByteCounters(
+                received: raw.received,
+                sent: raw.sent,
+                interfaceIndex: raw.index,
+                generation: generationsByName[name] ?? 0,
+                receivedPackets: raw.receivedPackets,
+                sentPackets: raw.sentPackets
+            )
+        }
+        return counters
+    }
+
+    private func ipAddress(for interface: String) -> String? {
+        var addresses: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&addresses) == 0, let addresses else {
+            return nil
+        }
+        defer { freeifaddrs(addresses) }
+
+        var firstIPv4: String?
+        var firstIPv6: String?
+        var cursor: UnsafeMutablePointer<ifaddrs>? = addresses
+
+        while let current = cursor {
+            defer { cursor = current.pointee.ifa_next }
+
+            let item = current.pointee
+            guard let name = item.ifa_name,
+                  String(cString: name) == interface,
+                  let address = item.ifa_addr else {
+                continue
+            }
+
+            let family = address.pointee.sa_family
+            guard family == UInt8(AF_INET) || family == UInt8(AF_INET6) else {
+                continue
+            }
+            if family == UInt8(AF_INET), firstIPv4 != nil {
+                continue
+            }
+            if family == UInt8(AF_INET6), (firstIPv4 != nil || firstIPv6 != nil) {
+                continue
+            }
+
+            var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            let result = getnameinfo(
+                address,
+                socklen_t(address.pointee.sa_len),
+                &host,
+                socklen_t(host.count),
+                nil,
+                0,
+                NI_NUMERICHOST
+            )
+            guard result == 0 else { continue }
+            let value = String(cString: host)
+            if family == UInt8(AF_INET) {
+                if !value.hasPrefix("169.254.") {
+                    firstIPv4 = value
+                }
+            } else if !value.hasPrefix("fe80:") && value != "::1" {
+                firstIPv6 = value
+            }
+        }
+
+        return firstIPv4 ?? firstIPv6
+    }
+
+    private func sampleInterfaceViaGetIfAddrs(
+        _ interface: String?,
+        capturedAtUptime: TimeInterval
+    ) -> (ipAddress: String?, bytes: NetworkByteSample) {
+        var addresses: UnsafeMutablePointer<ifaddrs>?
+        var observedAll: [String: RawInterfaceCounters] = [:]
 
         guard getifaddrs(&addresses) == 0, let addresses else {
             return (
@@ -276,10 +474,6 @@ final class NetworkCollector {
             }
 
             let interfaceName = String(cString: name)
-            if let interface, interfaceName != interface {
-                continue
-            }
-
             let family = address.pointee.sa_family
             if family == UInt8(AF_LINK), let data = item.ifa_data {
                 let flags = Int32(item.ifa_flags)
@@ -287,26 +481,30 @@ final class NetworkCollector {
                     continue
                 }
                 let networkData = data.assumingMemoryBound(to: if_data.self).pointee
-                let interfaceIndex = Self.linkInterfaceIndex(from: address)
-                if var existing = counters[interfaceName] {
-                    existing.received &+= networkData.ifi_ibytes
-                    existing.sent &+= networkData.ifi_obytes
-                    existing.receivedPackets = (existing.receivedPackets ?? 0) &+ networkData.ifi_ipackets
-                    existing.sentPackets = (existing.sentPackets ?? 0) &+ networkData.ifi_opackets
-                    if existing.interfaceIndex == nil {
-                        existing.interfaceIndex = interfaceIndex
-                    }
-                    counters[interfaceName] = existing
+                let interfaceIndex = Self.linkInterfaceIndex(from: address) ?? 0
+                let isRunning = (flags & IFF_RUNNING) != 0
+                if let existing = observedAll[interfaceName] {
+                    observedAll[interfaceName] = RawInterfaceCounters(
+                        index: existing.index == 0 ? interfaceIndex : existing.index,
+                        isRunning: existing.isRunning || isRunning,
+                        received: existing.received &+ UInt64(networkData.ifi_ibytes),
+                        sent: existing.sent &+ UInt64(networkData.ifi_obytes),
+                        receivedPackets: existing.receivedPackets &+ UInt64(networkData.ifi_ipackets),
+                        sentPackets: existing.sentPackets &+ UInt64(networkData.ifi_opackets)
+                    )
                 } else {
-                    counters[interfaceName] = InterfaceByteCounters(
-                        received: networkData.ifi_ibytes,
-                        sent: networkData.ifi_obytes,
-                        interfaceIndex: interfaceIndex,
-                        receivedPackets: networkData.ifi_ipackets,
-                        sentPackets: networkData.ifi_opackets
+                    observedAll[interfaceName] = RawInterfaceCounters(
+                        index: interfaceIndex,
+                        isRunning: isRunning,
+                        received: UInt64(networkData.ifi_ibytes),
+                        sent: UInt64(networkData.ifi_obytes),
+                        receivedPackets: UInt64(networkData.ifi_ipackets),
+                        sentPackets: UInt64(networkData.ifi_opackets)
                     )
                 }
-            } else if interface != nil && (family == UInt8(AF_INET) || family == UInt8(AF_INET6)) {
+            } else if let interface,
+                      interfaceName == interface,
+                      (family == UInt8(AF_INET) || family == UInt8(AF_INET6)) {
                 if family == UInt8(AF_INET), firstIPv4 != nil {
                     continue
                 }
@@ -336,6 +534,7 @@ final class NetworkCollector {
             }
         }
 
+        let counters = attachGenerations(from: observedAll, matching: interface)
         return (
             firstIPv4 ?? firstIPv6,
             NetworkByteSample(
@@ -344,6 +543,45 @@ final class NetworkCollector {
                 capturedAtUptime: capturedAtUptime
             )
         )
+    }
+
+    private static func interfaceName(
+        fromMessageBuffer raw: UnsafeRawBufferPointer,
+        messageOffset: Int,
+        messageLength: Int,
+        message: if_msghdr2
+    ) -> String? {
+        let info2HeaderSize = MemoryLayout<if_msghdr2>.size
+        if (message.ifm_addrs & RTA_IFP) != 0,
+           let familyOffset = MemoryLayout<sockaddr_dl>.offset(of: \.sdl_family),
+           let nlenOffset = MemoryLayout<sockaddr_dl>.offset(of: \.sdl_nlen),
+           let dataOffset = MemoryLayout<sockaddr_dl>.offset(of: \.sdl_data) {
+            let sdlOffset = messageOffset + info2HeaderSize
+            let messageEnd = messageOffset + messageLength
+            if sdlOffset + dataOffset <= messageEnd {
+                let sdlLen = Int(raw.loadUnaligned(fromByteOffset: sdlOffset, as: UInt8.self))
+                let sdlFamily = raw.loadUnaligned(fromByteOffset: sdlOffset + familyOffset, as: UInt8.self)
+                let sdlNameLen = Int(raw.loadUnaligned(fromByteOffset: sdlOffset + nlenOffset, as: UInt8.self))
+                let nameStart = sdlOffset + dataOffset
+                let nameEnd = nameStart + sdlNameLen
+                if sdlFamily == UInt8(AF_LINK),
+                   sdlNameLen > 0,
+                   dataOffset + sdlNameLen <= sdlLen,
+                   nameEnd <= messageEnd {
+                    let name = String(decoding: raw[nameStart..<nameEnd], as: UTF8.self)
+                    if !name.isEmpty {
+                        return name
+                    }
+                }
+            }
+        }
+
+        var nameBuffer = [CChar](repeating: 0, count: Int(IFNAMSIZ) + 1)
+        guard if_indextoname(UInt32(message.ifm_index), &nameBuffer) != nil else {
+            return nil
+        }
+        let name = String(cString: nameBuffer)
+        return name.isEmpty ? nil : name
     }
 
     private static func linkInterfaceIndex(from address: UnsafePointer<sockaddr>) -> UInt16? {
@@ -359,29 +597,42 @@ final class NetworkCollector {
     }
 }
 
-struct InterfaceByteCounters {
-    var received: UInt32
-    var sent: UInt32
-    var interfaceIndex: UInt16?
-    var receivedPackets: UInt32?
-    var sentPackets: UInt32?
+struct NetworkCounterSample: Equatable {
+    let index: UInt16
+    let generation: UInt64
+    let rxBytes: UInt64
+    let txBytes: UInt64
+    let rxPackets: UInt64
+    let txPackets: UInt64
+    let uptime: TimeInterval
+}
+
+struct InterfaceByteCounters: Equatable {
+    var received: UInt64
+    var sent: UInt64
+    var interfaceIndex: UInt16
+    var generation: UInt64
+    var receivedPackets: UInt64
+    var sentPackets: UInt64
 
     init(
-        received: UInt32,
-        sent: UInt32,
-        interfaceIndex: UInt16? = nil,
-        receivedPackets: UInt32? = nil,
-        sentPackets: UInt32? = nil
+        received: UInt64,
+        sent: UInt64,
+        interfaceIndex: UInt16 = 0,
+        generation: UInt64 = 0,
+        receivedPackets: UInt64 = 0,
+        sentPackets: UInt64 = 0
     ) {
         self.received = received
         self.sent = sent
         self.interfaceIndex = interfaceIndex
+        self.generation = generation
         self.receivedPackets = receivedPackets
         self.sentPackets = sentPackets
     }
 }
 
-struct NetworkByteSample {
+struct NetworkByteSample: Equatable {
     let interface: String?
     let countersByInterface: [String: InterfaceByteCounters]
     let capturedAtUptime: TimeInterval
