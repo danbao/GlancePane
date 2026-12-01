@@ -28,7 +28,7 @@ func loginItemAndWatchdogTestCases() -> [TestCase] {
             try await testLoginItemUnregisterFailureClearsStalePendingMarkerAndReconcilesRace()
         },
         TestCase("login item disable handles partial unregister errors safely") {
-            try testLoginItemDisableUnregistersWatchdogDespiteLegacyError()
+            try await testLoginItemDisableUnregistersWatchdogDespiteLegacyError()
         },
         TestCase("login item preparation cancellation exits cleanly") {
             try await testLoginItemPreparationCancellationExitsCleanly()
