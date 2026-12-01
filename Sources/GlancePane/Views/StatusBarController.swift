@@ -14,6 +14,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         let canMoveCurrentPageEarlier: Bool
         let canMoveCurrentPageLater: Bool
         let loginStatus: LoginItemStatus
+        let requiresWatchdogApproval: Bool
     }
 
     struct Actions {
@@ -32,7 +33,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         let onReloadConfig: () -> Void
         let onOpenConfigFolder: () -> Void
         let onQuit: () -> Void
-        let onMenuOpened: (LoginItemStatus) -> Void
+        let onMenuOpened: (LoginItemStatus, Bool) -> Void
     }
 
     private var statusItem: NSStatusItem?
@@ -58,7 +59,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         guard menu === statusMenu else { return }
         let state = stateProvider()
         rebuildMenu(menu, state: state)
-        actions.onMenuOpened(state.loginStatus)
+        actions.onMenuOpened(state.loginStatus, state.requiresWatchdogApproval)
     }
 
     private func configureStatusButton(_ button: NSStatusBarButton?) {
@@ -77,7 +78,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         button.toolTip = "GlancePane"
     }
 
-    private func rebuildMenu(_ menu: NSMenu, state: MenuState) {
+    func rebuildMenu(_ menu: NSMenu, state: MenuState) {
         menu.removeAllItems()
 
         menu.addItem(menuItem(title: state.displayTitle, symbolName: "display", isEnabled: false))
@@ -114,6 +115,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         menu.addItem(menuItem(title: "Settings…", symbolName: "gearshape", action: #selector(showSettings), keyEquivalent: ","))
 
         let loginStatus = state.loginStatus
+        let needsLoginApproval = loginStatus == .requiresApproval || state.requiresWatchdogApproval
         let loginItem = menuItem(
             title: "Launch at Login",
             symbolName: "arrow.clockwise.circle",
@@ -123,7 +125,14 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         )
         menu.addItem(loginItem)
 
-        if loginStatus == .requiresApproval {
+        if needsLoginApproval {
+            if loginStatus.isEnabled && state.requiresWatchdogApproval {
+                menu.addItem(menuItem(
+                    title: "Crash Relaunch Needs Approval",
+                    symbolName: "exclamationmark.triangle",
+                    isEnabled: false
+                ))
+            }
             menu.addItem(menuItem(
                 title: "Open Login Items Settings",
                 symbolName: "gear",

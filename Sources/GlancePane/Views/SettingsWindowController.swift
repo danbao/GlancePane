@@ -6,6 +6,7 @@ final class SettingsViewModel: ObservableObject {
     @Published private(set) var config: AppConfig
     @Published private(set) var displays: [DisplayDescriptor]
     @Published private(set) var loginStatus: LoginItemStatus
+    @Published private(set) var requiresWatchdogApproval: Bool
     @Published private(set) var detectedCodexExecutablePath: String?
     @Published var loginError: String?
 
@@ -33,6 +34,7 @@ final class SettingsViewModel: ObservableObject {
         config: AppConfig,
         displays: [DisplayDescriptor],
         loginStatus: LoginItemStatus,
+        requiresWatchdogApproval: Bool? = nil,
         onConfigChange: @escaping (AppConfig) -> Void,
         onLoginChange: @escaping (Bool) throws -> Void,
         onOpenLoginSettings: @escaping () -> Void,
@@ -46,6 +48,7 @@ final class SettingsViewModel: ObservableObject {
         self.config = config
         self.displays = displays
         self.loginStatus = loginStatus
+        self.requiresWatchdogApproval = requiresWatchdogApproval ?? (loginStatus == .requiresApproval)
         self.detectedCodexExecutablePath = CodexExecutableResolver.executableURL(
             configuredPath: config.agents.codex.executablePath
         )?.path
@@ -73,6 +76,7 @@ final class SettingsViewModel: ObservableObject {
         config: AppConfig,
         displays: [DisplayDescriptor],
         loginStatus: LoginItemStatus,
+        requiresWatchdogApproval: Bool? = nil,
         preservePendingDrafts: Bool = true
     ) {
         let previousConfig = self.config
@@ -80,6 +84,7 @@ final class SettingsViewModel: ObservableObject {
         self.config = config
         self.displays = displays
         self.loginStatus = loginStatus
+        self.requiresWatchdogApproval = requiresWatchdogApproval ?? (loginStatus == .requiresApproval)
         loginError = nil
         syncDrafts(from: config, previous: previousConfig, preservePending: preservePendingDrafts)
         if previousExecutable != config.agents.codex.executablePath || detectedCodexExecutablePath == nil {
@@ -299,8 +304,27 @@ final class SettingsViewModel: ObservableObject {
         }
     }
 
-    func updateLoginStatus(_ status: LoginItemStatus) {
+    var showsLoginApprovalAction: Bool {
+        loginStatus == .requiresApproval || requiresWatchdogApproval
+    }
+
+    var loginStatusSummary: String {
+        if loginStatus == .enabled, requiresWatchdogApproval {
+            return "On (Watchdog Approval Required)"
+        }
+        return loginStatus.title
+    }
+
+    var loginApprovalNotice: String? {
+        if loginStatus == .enabled, requiresWatchdogApproval {
+            return "Launch at Login is active via the fallback item, but crash relaunch requires approving GlancePane in System Settings."
+        }
+        return nil
+    }
+
+    func updateLoginStatus(_ status: LoginItemStatus, requiresWatchdogApproval: Bool? = nil) {
         loginStatus = status
+        self.requiresWatchdogApproval = requiresWatchdogApproval ?? (status == .requiresApproval)
     }
 
     func openLoginSettings() { onOpenLoginSettings() }
@@ -708,8 +732,13 @@ private struct BehaviorSettingsView: View {
                     )
                 )
                 .disabled(model.loginStatus == .requiresApproval || model.loginStatus == .unavailable)
-                LabeledContent("System Status", value: model.loginStatus.title)
-                if model.loginStatus == .requiresApproval {
+                LabeledContent("System Status", value: model.loginStatusSummary)
+                if let approvalNotice = model.loginApprovalNotice {
+                    Text(approvalNotice)
+                        .foregroundStyle(.secondary)
+                        .font(.callout)
+                }
+                if model.showsLoginApprovalAction {
                     Button("Open Login Items Settings", action: model.openLoginSettings)
                 }
                 if let error = model.loginError {

@@ -342,6 +342,8 @@ struct GlancePaneTestRunner {
         tests.append(contentsOf: dashboardCompositionTestCases())
         tests.append(contentsOf: auditOptimizationTestCases())
         tests.append(contentsOf: issue33RegressionTestCases())
+        tests.append(contentsOf: networkRoutingMessageTestCases())
+        tests.append(contentsOf: networkCounterSourceTestCases())
 
         let filter = ProcessInfo.processInfo.environment["GLANCEPANE_TEST_FILTER"] ?? ""
         let selectedTests = tests.filter { filter.isEmpty || $0.name.localizedCaseInsensitiveContains(filter) }
@@ -2843,7 +2845,8 @@ private func testLoginItemMigratesLegacyRegistration() async throws {
     )
     try await approvalService.prepareForLaunch()
     try expectEqual(retainedLegacy.unregisterCalls, 0)
-    try expectEqual(approvalService.status, .requiresApproval)
+    try expectEqual(approvalService.status, .enabled)
+    try expectEqual(approvalService.requiresWatchdogApproval, true)
     try expectEqual(
         try String(contentsOf: directory.appendingPathComponent("approval-version"), encoding: .utf8),
         "0.4.0+11"
@@ -3199,7 +3202,7 @@ private func testLoginItemDisableUnregistersWatchdogDespiteLegacyError() throws 
 
     try expect(threwLegacyError, "legacy unregister error should still propagate")
     try expectEqual(watchdog.unregisterCalls, 1)
-    try expectEqual(service.status, .disabled)
+    try expectEqual(service.status, .enabled)
     try expect(!FileManager.default.fileExists(atPath: versionURL.path), "version marker should be removed once watchdog unregisters")
     try expect(!FileManager.default.fileExists(atPath: pendingURL.path), "pending marker should be removed on disable")
 
